@@ -22,7 +22,7 @@ All tenant data access is scoped by `organization_id` derived from authenticated
 Core stack:
 
 - Fastify 5 + TypeScript (ESM)
-- Supabase Postgres clients (anon + service role)
+- Supabase Auth with a publishable key and privileged database/Storage access with a server-only secret key
 - Redis + BullMQ
 - OpenTelemetry + Prometheus metrics
 - Zod validation

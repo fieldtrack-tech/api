@@ -1,6 +1,7 @@
 -- F01: protect both ends of the employee/account ownership invariant.
 -- Do not silently unlink existing evidence. Invalid installations must review
 -- their links explicitly before this forward migration can be applied.
+BEGIN;
 LOCK TABLE public.users, public.employees IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 BEGIN
@@ -51,3 +52,5 @@ REVOKE ALL ON FUNCTION public.enforce_employee_user_link(), public.enforce_linke
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.enforce_employee_user_link(), public.enforce_linked_user_ownership()
   TO service_role;
+
+COMMIT;
