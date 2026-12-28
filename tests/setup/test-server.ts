@@ -59,7 +59,7 @@ export async function buildTestApp(): Promise<FastifyInstance> {
     if (error instanceof AppError) {
       void reply.status(error.statusCode).send({
         success: false,
-        error: error.message,
+        error: (error as Error).message,
         requestId: request.id,
       });
       return;
@@ -71,7 +71,7 @@ export async function buildTestApp(): Promise<FastifyInstance> {
     if (builtinStatus !== undefined && builtinStatus >= 400 && builtinStatus < 500) {
       void reply.status(builtinStatus).send({
         success: false,
-        error: error.message,
+        error: (error as Error).message,
         requestId: request.id,
       });
       return;
@@ -97,7 +97,7 @@ export function signEmployeeToken(
 ): string {
   // Embed employee_id so auth middleware can set request.employeeId without a DB call.
   // In tests, employee_id == userId for simplicity (same UUID, no actual DB mapping).
-  return app.jwt.sign({ sub: userId, role: "EMPLOYEE", org_id: orgId, employee_id: userId });
+  return app.jwt.sign({ sub: userId, role: "EMPLOYEE", org_id: orgId, employee_id: userId } as never);
 }
 
 export function signAdminToken(
@@ -105,5 +105,5 @@ export function signAdminToken(
   userId = TEST_ADMIN_ID,
   orgId = TEST_ORG_ID,
 ): string {
-  return app.jwt.sign({ sub: userId, role: "ADMIN", org_id: orgId });
+  return app.jwt.sign({ sub: userId, role: "ADMIN", org_id: orgId } as never);
 }

@@ -5,6 +5,7 @@ import { redisConnectionOptions } from "../config/redis.js";
 import { env } from "../config/env.js";
 import { supabaseServiceClient as supabase } from "../config/supabase.js";
 import { invalidateOrgAnalytics } from "../utils/cache.js";
+import { fetchAllPages } from "../utils/exhaustive-pagination.js";
 import {
   analyticsJobsTotal,
   analyticsJobDurationSeconds,
@@ -78,12 +79,16 @@ async function updateDashboardSnapshot(
     const today = new Date().toISOString().substring(0, 10);
 
     // Three queries run in parallel — none block each other.
-    const [empStatusResult, todayMetricsResult, pendingExpResult] =
+    const [empRows, todayMetricsResult, pendingRows] =
       await Promise.all([
-        supabase
-          .from("employee_latest_sessions")
-          .select("status")
-          .eq("organization_id", organizationId),
+        fetchAllPages(
+          supabase
+            .from("employee_latest_sessions")
+            .select("status")
+            .eq("organization_id", organizationId)
+            .order("employee_id", { ascending: true }),
+          "Analytics worker: dashboard snapshot employee status query failed",
+        ),
 
         supabase
           .from("org_daily_metrics")
@@ -92,43 +97,36 @@ async function updateDashboardSnapshot(
           .eq("date", today)
           .maybeSingle(),
 
-        supabase
-          .from("expenses")
-          .select("amount")
-          .eq("organization_id", organizationId)
-          .eq("status", "PENDING"),
+        fetchAllPages(
+          supabase
+            .from("expenses")
+            .select("amount")
+            .eq("organization_id", organizationId)
+            .eq("status", "PENDING")
+            .order("id", { ascending: true }),
+          "Analytics worker: dashboard snapshot pending expense query failed",
+        ),
       ]);
 
-    if (empStatusResult.error) {
-      app.log.warn(
-        { organizationId, error: empStatusResult.error.message },
-        "Analytics worker: dashboard snapshot — employee_latest_sessions query failed",
-      );
-      return;
-    }
-    if (pendingExpResult.error) {
-      app.log.warn(
-        { organizationId, error: pendingExpResult.error.message },
-        "Analytics worker: dashboard snapshot — expenses query failed",
-      );
-      return;
+    if (todayMetricsResult.error) {
+      throw new Error(`dashboard snapshot daily metrics query failed: ${todayMetricsResult.error.message}`);
     }
 
-    const empRows = (empStatusResult.data ?? []) as Array<{ status: string | null }>;
-    const activeCount = empRows.filter((r) => r.status === "ACTIVE").length;
-    const recentCount = empRows.filter((r) => r.status === "RECENT").length;
-    const inactiveCount = empRows.length - activeCount - recentCount;
+    const typedEmpRows = empRows as Array<{ status: string | null }>;
+    const activeCount = typedEmpRows.filter((r) => r.status === "ACTIVE").length;
+    const recentCount = typedEmpRows.filter((r) => r.status === "RECENT").length;
+    const inactiveCount = typedEmpRows.length - activeCount - recentCount;
 
     const todayRow = todayMetricsResult.data as {
       total_sessions: number;
       total_distance_km: number;
     } | null;
 
-    const pendingRows = (pendingExpResult.data ?? []) as Array<{ amount: number }>;
-    const pendingExpenseCount = pendingRows.length;
+    const typedPendingRows = pendingRows as Array<{ amount: number }>;
+    const pendingExpenseCount = typedPendingRows.length;
     const pendingExpenseAmount =
       Math.round(
-        pendingRows.reduce((sum, e) => sum + Number(e.amount), 0) * 100,
+        typedPendingRows.reduce((sum, e) => sum + Number(e.amount), 0) * 100,
       ) / 100;
 
     const { error: upsertErr } = await supabase
@@ -227,23 +225,21 @@ export async function processAnalyticsJob(
   // Only sessions with both checkout_at and total_distance_km set are included,
   // which means the distance worker has run on each of them.
 
-  const { data: empSessions, error: empErr } = await supabase
-    .from("attendance_sessions")
-    .select("total_distance_km, total_duration_seconds")
-    .eq("employee_id", employeeId)
-    .eq("organization_id", organizationId)
-    .gte("checkin_at", sessionDate)
-    .lt("checkin_at", nextDay)
-    .not("checkout_at", "is", null)
-    .not("total_distance_km", "is", null);
+  const empSessions = await fetchAllPages(
+    supabase
+      .from("attendance_sessions")
+      .select("total_distance_km, total_duration_seconds")
+      .eq("employee_id", employeeId)
+      .eq("organization_id", organizationId)
+      .gte("checkin_at", sessionDate)
+      .lt("checkin_at", nextDay)
+      .not("checkout_at", "is", null)
+      .not("total_distance_km", "is", null)
+      .order("id", { ascending: true }),
+    "Analytics worker: employee sessions query failed",
+  );
 
-  if (empErr) {
-    throw new Error(
-      `Analytics worker: employee sessions query failed: ${empErr.message}`,
-    );
-  }
-
-  const empRows = (empSessions ?? []) as Array<{
+  const empRows = empSessions as Array<{
     total_distance_km: number;
     total_duration_seconds: number | null;
   }>;
@@ -284,19 +280,17 @@ export async function processAnalyticsJob(
   // org level. Since we just upserted the right employee row, these figures are
   // current for all employees who have completed sessions today.
 
-  const { data: orgRows, error: orgErr } = await supabase
-    .from("employee_daily_metrics")
-    .select("sessions, distance_km, duration_seconds")
-    .eq("organization_id", organizationId)
-    .eq("date", sessionDate);
+  const orgRows = await fetchAllPages(
+    supabase
+      .from("employee_daily_metrics")
+      .select("sessions, distance_km, duration_seconds")
+      .eq("organization_id", organizationId)
+      .eq("date", sessionDate)
+      .order("employee_id", { ascending: true }),
+    "Analytics worker: org metrics aggregation query failed",
+  );
 
-  if (orgErr) {
-    throw new Error(
-      `Analytics worker: org metrics aggregation query failed: ${orgErr.message}`,
-    );
-  }
-
-  const typedOrgRows = (orgRows ?? []) as Array<{
+  const typedOrgRows = orgRows as Array<{
     sessions: number;
     distance_km: number;
     duration_seconds: number;
@@ -399,8 +393,6 @@ export function startAnalyticsWorker(app: FastifyInstance): Worker | null {
     return null;
   }
 
-  workerStarted = true;
-
   const worker = new Worker<AnalyticsJobData>(
     "analytics",
     (job) => processAnalyticsJob(job, app),
@@ -429,24 +421,24 @@ export function startAnalyticsWorker(app: FastifyInstance): Worker | null {
     app.log.error({ err }, "Analytics worker: uncaught worker error");
   });
 
-  // Fired only after ALL retry attempts are exhausted — job will not be retried.
+  workerStarted = true;
+  worker.on("closed", () => { workerStarted = false; });
   worker.on("failed", (job: Job<AnalyticsJobData> | undefined, err: Error) => {
+    if (job?.finishedOn == null) return;
     analyticsJobsTotal.labels("failed").inc();
     // Phase 22: Dedicated permanent-failure counter used by the Prometheus alert rule.
     analyticsJobFailuresTotal.inc();
     app.log.error(
-      { jobId: job?.id, sessionId: job?.data.sessionId, err },
-      "Analytics worker: job permanently failed after all retries",
+      { jobId: job.id, sessionId: job.data.sessionId, err },
+      "Analytics worker: job permanently failed",
     );
     // Phase 22: Move to dead letter queue for operator review / manual replay.
-    if (job?.data) {
-      moveToDeadLetter(job.data, err.message).catch((dlqErr: unknown) => {
-        app.log.error(
-          { jobId: job.id, dlqErr },
-          "Analytics worker: failed to move job to dead letter queue",
-        );
-      });
-    }
+    void moveToDeadLetter(job.data, err.message).catch((dlqErr: unknown) => {
+      app.log.error(
+        { jobId: job.id, dlqErr },
+        "Analytics worker: failed to move job to dead letter queue",
+      );
+    });
   });
 
   app.log.info(

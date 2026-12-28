@@ -3,7 +3,6 @@ import fastifyPlugin from "fastify-plugin";
 import fastifySwagger from "@fastify/swagger";
 import fastifySwaggerUI from "@fastify/swagger-ui";
 import { jsonSchemaTransform } from "fastify-type-provider-zod";
-import { z } from "zod";
 import { env } from "../config/env.js";
 
 /**
@@ -21,50 +20,6 @@ import { env } from "../config/env.js";
  *
  * Phase 19: API Contract & Documentation Layer
  */
-
-// ─── Standard Response Schemas ────────────────────────────────────────────────
-
-/**
- * Global success response envelope schema.
- * All successful API responses follow this pattern.
- */
-export const successResponseSchema = <T extends z.ZodTypeAny>(dataSchema: T) =>
-  z.object({
-    success: z.literal(true),
-    data: dataSchema,
-  });
-
-/**
- * Global error response envelope schema.
- * All error responses follow this pattern.
- */
-export const errorResponseSchema = z.object({
-  success: z.literal(false),
-  error: z.string().describe("Human-readable error message"),
-  requestId: z.string().uuid().describe("Unique request identifier for tracing"),
-});
-
-/**
- * Standard pagination query parameters.
- * Used by all list endpoints.
- */
-export const paginationQuerySchema = z.object({
-  page: z.coerce
-    .number()
-    .int()
-    .min(1)
-    .default(1)
-    .describe("Page number (1-indexed)"),
-  limit: z.coerce
-    .number()
-    .int()
-    .min(1)
-    .max(100)
-    .default(20)
-    .describe("Items per page (max 100)"),
-});
-
-// ─── OpenAPI Plugin ───────────────────────────────────────────────────────────
 
 async function openApiPlugin(app: FastifyInstance): Promise<void> {
   // Register Swagger with OpenAPI 3.0 specification

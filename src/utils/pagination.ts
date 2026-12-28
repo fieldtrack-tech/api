@@ -14,7 +14,7 @@ interface Rangeable {
 // ─── Helper ───────────────────────────────────────────────────────────────────
 
 /**
- * Applies cursor pagination to any Supabase query builder.
+ * Applies offset pagination to a Supabase query builder.
  *
  * - page is clamped to ≥ 1
  * - limit is clamped to [1, MAX_LIMIT]
@@ -31,13 +31,14 @@ export function applyPagination<T extends Rangeable>(
   query: T,
   page: number,
   limit: number,
+  maxLimit: number = PAGINATION_DEFAULTS.MAX_LIMIT,
 ): T {
-  const safePage = Math.max(1, Number(page) || 1);
-  const safeLimit = Math.min(
-    PAGINATION_DEFAULTS.MAX_LIMIT,
-    Number(limit) || PAGINATION_DEFAULTS.LIMIT,
-  );
+  const pageNumber = Math.trunc(Number(page));
+  const safePage = Number.isSafeInteger(pageNumber) ? Math.max(1, pageNumber) : 1;
+  const cap = Number.isSafeInteger(maxLimit) && maxLimit > 0 ? maxLimit : PAGINATION_DEFAULTS.MAX_LIMIT;
+  const requested = Number(limit) || PAGINATION_DEFAULTS.LIMIT;
+  const safeLimit = Math.min(cap, Math.max(1, Math.trunc(requested)));
   const offset = (safePage - 1) * safeLimit;
-  
+
   return query.range(offset, offset + safeLimit - 1);
 }

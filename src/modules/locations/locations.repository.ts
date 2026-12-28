@@ -2,9 +2,13 @@ import { supabaseServiceClient as supabase } from "../../config/supabase.js";
 import { orgTable } from "../../db/query.js";
 import type { TenantContext } from "../../utils/tenant.js";
 import { applyPagination } from "../../utils/pagination.js";
+import { fetchAllPages } from "../../utils/exhaustive-pagination.js";
 import type { FastifyRequest } from "fastify";
 import type { LocationRecord, CreateLocationBody } from "./locations.schema.js";
 import { BadRequestError, ForbiddenError } from "../../utils/errors.js";
+
+/** Internal distance reads use the worker's 1,000-point chunk size. */
+const DISTANCE_QUERY_MAX_LIMIT = 1_000;
 
 type LocationIngestResult = {
     inserted: LocationRecord[];
@@ -55,16 +59,10 @@ export const locationsRepository = {
             .order("recorded_at", { ascending: true });
 
         if (employeeId !== undefined) {
-            query = query.eq("employee_id", employeeId) as typeof query;
+            query = query.eq("employee_id", employeeId);
         }
 
-        const rows: LocationRecord[] = [];
-        for (;;) {
-            const { data, error } = await query.range(rows.length, rows.length + 499);
-            if (error) throw new Error(`Failed to fetch location history: ${error.message}`);
-            rows.push(...(data ?? []));
-            if ((data?.length ?? 0) < 500) return rows;
-        }
+        return fetchAllPages<LocationRecord>(query, "Failed to fetch location history");
     },
 
     async findPointsForDistancePaginated(
@@ -80,6 +78,7 @@ export const locationsRepository = {
                 .order("recorded_at", { ascending: true }),
             page,
             limit,
+            DISTANCE_QUERY_MAX_LIMIT,
         );
 
         if (error) {

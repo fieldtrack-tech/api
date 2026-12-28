@@ -1,10 +1,10 @@
 # Infra Contract
 
-This document defines the **canonical naming contract** between the API repo and the
-infra repo. All values here are the single source of truth. CI guards enforce these
-values where covered by the guards. Source audit: 2026-11-24. API and infra
-currently have different routing/state behavior; guards do not enforce one
-shared cross-repository deployment controller.
+This document defines the **canonical naming contract** between the API repo and
+the infra repo. All values here are the single source of truth. CI guards enforce
+these values where covered by the guards. Updated 2026-12-22: API and infra still
+have separate controllers, but they now serialize writes to shared nginx state
+with one lock. Live overlap/rollback behavior remains unverified.
 
 ---
 
@@ -44,8 +44,8 @@ Persistent across reboots (in `/var/lib`, not tmpfs `/var/run`).
 
 This is **API deploy state**. The API script uses `FIELDTRACK_STATE_DIR` or a
 `$DEPLOY_ROOT/.fieldtrack` fallback if needed. Infra `nginx-sync.sh` deliberately
-does not read/write active-slot: it selects an explicit backend override, the
-live config's existing container, or auto-discovers green then blue.
+does not read/write active-slot: it selects an explicit backend override, a
+healthy live-config container, or a healthy green/blue slot.
 
 Backup (belt-and-suspenders):
 ```
@@ -76,6 +76,12 @@ $INFRA_ROOT/nginx/backup/           (rolling backup directory)
 ```
 
 Default `INFRA_ROOT` on server: `/opt/infra`
+
+The API deploy and infra sync/watchdog serialize routing transitions using
+`$INFRA_ROOT/nginx/live/.fieldtrack-routing.lock`. If the default is overridden,
+set `FIELDTRACK_ROUTING_LOCK_FILE` to the exact same path in both environments.
+Shell/source checks passed locally; real overlap and rollback tests remain a
+deployment gate.
 
 ---
 
@@ -121,14 +127,15 @@ The API deploy script (`scripts/deploy.sh`) and `scripts/vps-readiness-check.sh`
 
 ## Coordination and reliability caveats
 
-Infra sync force-recreates nginx and the infra workflow installs a once-per-minute
-sync watchdog. The sync script has no unchanged-config no-op or shared API deploy
-lock. Both controllers can write `$INFRA_ROOT/nginx/live/api.conf`; coordinate
-them until locking/ownership is unified. Proxy restarts interrupt long-lived
-connections, so the API's blue-green slot model alone is not zero downtime.
+The infra workflow installs a once-per-minute sync watchdog. A healthy watchdog
+run is a no-op when rendered routing is unchanged; real apply paths retain only a
+bounded set of config backups. Both controllers can write
+`$INFRA_ROOT/nginx/live/api.conf`, so they share the routing lock above. Runtime
+overlap and proxy connection behavior still need staging validation; the API's
+blue-green slot model alone is not a zero-downtime guarantee.
 
-The checked-in Redis broker has AOF but uses `allkeys-lru` at 200 MB, which can
-evict BullMQ state. It has no configured password or TLS on the private bridge.
-Do not document guaranteed queue durability or encrypted HMAC-secret transport
-from this compose file. Monitoring is operationally optional, but its containers
+The checked-in Redis broker uses AOF and `noeviction` at 200 MB to avoid evicting
+BullMQ state. It has no configured password or TLS on the private bridge. Do not
+document guaranteed queue durability or encrypted HMAC-secret transport from
+this compose file. Monitoring is operationally optional, but its containers
 share the host/network and can still contribute resource pressure.

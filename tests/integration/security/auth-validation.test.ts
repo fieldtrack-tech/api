@@ -40,7 +40,14 @@ vi.mock("../../../src/modules/expenses/expenses.repository.js", () => ({
 
 vi.mock("../../../src/config/supabase.js", () => ({
   supabaseServiceClient: {
-    from: vi.fn().mockReturnThis(),
+    from: vi.fn(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+        error: null,
+      }),
+    })),
     storage: {
       from: vi.fn().mockReturnThis(),
       createSignedUploadUrl: vi.fn(),
@@ -71,6 +78,11 @@ import { expensesRepository } from "../../../src/modules/expenses/expenses.repos
 
 const ORG_A_EMPLOYEE_ID = TEST_EMPLOYEE_ID;
 
+/** Sign deliberately malformed claims to exercise runtime JWT validation. */
+function signRawToken(app: FastifyInstance, payload: object): string {
+  return app.jwt.sign(payload as never);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("Authentication Validation", () => {
@@ -85,7 +97,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with role=SUPERVISOR (removed role)", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "ffffffff-ffff-4fff-8fff-ffffffffffff",
       role: "SUPERVISOR",
       org_id: TEST_ORG_ID,
@@ -102,7 +114,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with role=FINANCE (removed role)", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "11111111-1111-4111-8111-111111111111",
       role: "FINANCE",
       org_id: TEST_ORG_ID,
@@ -118,7 +130,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with role=TEAM_LEAD (removed role)", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "22222222-2222-4222-8222-222222222222",
       role: "TEAM_LEAD",
       org_id: TEST_ORG_ID,
@@ -134,7 +146,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with no role claim", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "33333333-3333-4333-8333-333333333333",
       org_id: TEST_ORG_ID,
     });
@@ -149,7 +161,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with no org_id claim", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "44444444-4444-4444-8444-444444444444",
       role: "EMPLOYEE",
     });
@@ -164,7 +176,7 @@ describe("Authentication Validation", () => {
   });
 
   it("rejects a token with a non-UUID org_id", async () => {
-    const token = app.jwt.sign({
+    const token = signRawToken(app, {
       sub: "55555555-5555-4555-8555-555555555555",
       role: "EMPLOYEE",
       org_id: "not-a-valid-uuid",

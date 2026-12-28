@@ -15,20 +15,6 @@ export function requireRole(role: JwtPayload["role"]) {
 }
 
 /**
- * Creates a preHandler hook that allows any of the given roles.
- * Use when both ADMIN and EMPLOYEE should access the same endpoint.
- */
-export function requireAnyRole(...roles: JwtPayload["role"][]) {
-    return async (request: FastifyRequest): Promise<void> => {
-        if (!roles.includes(request.user.role)) {
-            throw new ForbiddenError(
-                `This action requires one of: ${roles.join(", ")}`,
-            );
-        }
-    };
-}
-
-/**
  * preHandler hook that asserts the request has a resolved employee identity.
  * Use AFTER authenticate. Rejects ADMIN users and any token missing employee_id.
  *

@@ -18,8 +18,6 @@ permissions:
   security-events: write
 
 jobs:
-  # Job name MUST stay "codeql-lite" — branch protection references this exact
-  # status check: "CodeQL — PR Scan (lightweight) / codeql-lite"
   codeql-lite:
     name: CodeQL Lite (PR)
     runs-on: ubuntu-latest
@@ -34,21 +32,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Setup Node.js (match production)
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      # Build so CodeQL can trace data flows through compiled output.
-      - name: Build API
-        run: npm run build || true
-
-      # Initialize AFTER install + build so the database includes all sources.
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:

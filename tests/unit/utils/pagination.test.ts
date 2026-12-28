@@ -56,6 +56,16 @@ describe("applyPagination()", () => {
   });
 
   describe("limit clamping", () => {
+    it.each([
+      [2, -10, [1, 1]],
+      [2.9, 3.5, [3, 5]],
+      [Infinity, 10, [0, 9]],
+    ] as const)("uses a valid integer range for page %s and limit %s", (page, limit, range) => {
+      const q = makeMockQuery();
+      applyPagination(q, page, limit);
+      expect(q.getCalls()[0]).toEqual(range);
+    });
+
     it("limit above MAX_LIMIT is clamped to MAX_LIMIT (100)", () => {
       const q = makeMockQuery();
       applyPagination(q, 1, 200);
@@ -74,6 +84,12 @@ describe("applyPagination()", () => {
       applyPagination(q, 1, 0);
       const [from, to] = q.getCalls()[0]!;
       expect(to - from + 1).toBe(PAGINATION_DEFAULTS.LIMIT);
+    });
+
+    it("allows trusted internal callers to request a larger bounded chunk", () => {
+      const q = makeMockQuery();
+      applyPagination(q, 1, 1_000, 1_000);
+      expect(q.getCalls()[0]).toEqual([0, 999]);
     });
   });
 

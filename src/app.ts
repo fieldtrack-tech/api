@@ -17,6 +17,7 @@ import abuseLoggingPlugin from "./plugins/security/abuse-logging.plugin.js";
 import openApiPlugin from "./plugins/openapi.plugin.js";
 import { registerZod } from "./plugins/zod.plugin.js";
 import { apiKeysRepository } from "./modules/api-keys/api-keys.repository.js";
+import { sseEventBus } from "./utils/sse-emitter.js";
 // @fastify/compress intentionally removed: on Node.js >= 22.15, the
 // peek-stream dependency (fastify-compress-#355) causes silent onSend
 // hook failures that return an empty body with status 200.
@@ -186,6 +187,18 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // Register routes
   await registerRoutes(app);
+
+  // SSE has immediate in-process delivery plus Redis fanout for connections
+  // pinned to another API process/blue-green slot. Keep unit/integration tests
+  // isolated from external Redis; production Redis failures remain non-fatal.
+  if (env.APP_ENV !== "test") {
+    sseEventBus.start((error) => {
+      app.log.warn({ err: error }, "SSE Redis pub/sub error");
+    });
+    app.addHook("onClose", async () => {
+      sseEventBus.stop();
+    });
+  }
 
   // NOTE: Workers and startup recovery are intentionally started in server.ts
   // after app.listen() resolves. This keeps lifecycle explicit and prevents

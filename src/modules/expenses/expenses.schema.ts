@@ -17,13 +17,10 @@ export const createExpenseBodySchema = z.object({
     .string()
     .min(3, { message: "description must be at least 3 characters" })
     .max(500, { message: "description must not exceed 500 characters" }),
-  receipt_url: z
-    .string()
-    .url({ message: "receipt_url must be a valid URL" })
-    .refine((url) => url.startsWith("https://"), {
-      message: "receipt_url must use HTTPS",
-    })
-    .optional(),
+  // Private Storage object reference: {organization_id}/{employee_id}/{file}.
+  // Ownership and exact path shape are enforced by the service using the
+  // authenticated employee context before persistence.
+  receipt_url: z.string().min(1).max(512).optional(),
   idempotency_key: z
     .string()
     .min(1, { message: "idempotency_key must not be empty" })

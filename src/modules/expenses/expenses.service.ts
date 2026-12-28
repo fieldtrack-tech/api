@@ -33,6 +33,22 @@ import { enqueueExpenseCreated, enqueueExpenseResolved } from "../../workers/sna
  *  - Cannot act on expenses from other organizations (enforced via enforceTenant()).
  */
 export const expensesService = {
+  /** Reject stale employee JWTs after deactivation, independently of Auth ban success. */
+  async assertActiveEmployee(request: FastifyRequest): Promise<string> {
+    requireEmployeeContext(request);
+    const { data, error } = await supabaseServiceClient
+      .from("employees")
+      .select("id")
+      .eq("id", request.employeeId)
+      .eq("user_id", request.user.sub)
+      .eq("organization_id", request.organizationId)
+      .eq("is_active", true)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to validate active employee: ${error.message}`);
+    if (!data) throw new ForbiddenError("Employee is inactive or no longer linked to this account.", "EMPLOYEE_INACTIVE");
+    return request.employeeId;
+  },
+
   /**
    * Create a new expense for the authenticated employee.
    * Status is always PENDING on creation — no override allowed.
@@ -45,8 +61,8 @@ export const expensesService = {
     if (request.user.role === "ADMIN") {
       throw new ForbiddenError("Admin users cannot create expenses.");
     }
-    requireEmployeeContext(request);
-    const employeeId = request.employeeId;
+    const employeeId = await this.assertActiveEmployee(request);
+    this.assertOwnedReceiptReference(request, employeeId, body.receipt_url);
 
     const { expense, created } = await expensesRepository.createExpense(
       request,
@@ -129,8 +145,7 @@ export const expensesService = {
     limit: number,
     status: string = "all",
   ): Promise<{ data: EnrichedExpense[]; total: number }> {
-    const employeeId = request.employeeId;
-    if (!employeeId) return { data: [], total: 0 };
+    const employeeId = await this.assertActiveEmployee(request);
 
     return expensesRepository.findExpensesByUser(request, employeeId, page, limit, status);
   },
@@ -283,8 +298,7 @@ export const expensesService = {
     extension: string,
     mimeType?: string,
   ): Promise<{ uploadUrl: string; receiptUrl: string }> {
-    requireEmployeeContext(request);
-    const employeeId = request.employeeId!;
+    const employeeId = await this.assertActiveEmployee(request);
 
     const ALLOWED_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "pdf"] as const;
     const ext = extension.toLowerCase().replace(/^\./, "");
@@ -339,5 +353,23 @@ export const expensesService = {
       uploadUrl: data.signedUrl,
       receiptUrl: data.path,
     };
+  },
+
+  assertOwnedReceiptReference(
+    request: FastifyRequest,
+    employeeId: string,
+    receiptReference: string | undefined,
+  ): void {
+    if (receiptReference === undefined) return;
+    const prefix = `${request.organizationId}/${employeeId}/`;
+    const filename = receiptReference.startsWith(prefix)
+      ? receiptReference.slice(prefix.length)
+      : "";
+    if (
+      !filename || filename.includes("/") || filename === "." || filename === ".." ||
+      !/^[0-9a-f-]{36}\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)
+    ) {
+      throw new BadRequestError("receipt_url must reference a receipt uploaded for this employee", "INVALID_RECEIPT_REFERENCE");
+    }
   },
 };

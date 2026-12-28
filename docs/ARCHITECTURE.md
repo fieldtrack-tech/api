@@ -151,10 +151,14 @@ Implemented observability:
 Real-time admin updates:
 
 - SSE stream at `/admin/events`
-- org-scoped event bus for session and expense updates
+- organization-scoped Redis pub/sub fanout for session and expense updates
 
-The event bus is process-local, not a Redis/pub-sub fanout across replicas. The
-current browser EventSource uses a query token while the API accepts bearer
-headers; the browser connection is not operational without a transport fix.
+Events are delivered immediately to local clients and published to Redis for
+other API processes. Redis Pub/Sub is ephemeral: the web client refreshes
+SSE-affected views after its stream reconnects, and API subscriber readiness or
+recovery emits a `system.refresh` event to clients connected to that process.
+Local fake pub/sub regressions cover cross-process routing, organization
+isolation, and recovery refresh; live Redis reconnect and blue-green overlap
+behavior still require deployment tests.
 Liveness is set after listen, before workers start. `/ready` checks Redis/DB/queue
 access but reports worker status without including it in its ready decision.

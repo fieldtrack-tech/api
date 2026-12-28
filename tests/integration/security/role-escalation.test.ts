@@ -47,7 +47,11 @@ vi.mock("../../../src/config/redis.js", () => ({
 // the top-level JWT claims so the DB lookup path is never taken)
 vi.mock("../../../src/config/supabase.js", () => ({
   supabaseServiceClient: {
-    from: vi.fn().mockReturnThis(),
+    from: vi.fn(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { id: "active-employee" }, error: null }),
+    })),
     storage: { from: vi.fn().mockReturnThis() },
   },
   supabaseAnonClient: { from: vi.fn().mockReturnThis() },
@@ -111,7 +115,7 @@ async function buildProductionModeApp(): Promise<FastifyInstance> {
     const status = (error as { statusCode?: number }).statusCode ?? 500;
     void reply.status(status).send({
       success: false,
-      error: error.message,
+      error: (error as Error).message,
       requestId: request.id,
     });
   });

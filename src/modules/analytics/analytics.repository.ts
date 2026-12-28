@@ -7,6 +7,7 @@ import type {
   SessionWithEmployeeRow,
 } from "./analytics.schema.js";
 import type { SessionTrendEntry } from "../../types/shared.js";
+import { fetchAllPages } from "../../utils/exhaustive-pagination.js";
 
 /**
  * Analytics repository — read-only queries for the analytics layer.
@@ -43,7 +44,8 @@ export const analyticsRepository = {
   ): Promise<MinimalSessionRow[]> {
     let query = orgTable(request, "attendance_sessions")
       .select("id, employee_id, total_distance_km, total_duration_seconds")
-      .order("checkin_at", { ascending: false });
+      .order("checkin_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (from !== undefined) {
       query = query.gte("checkin_at", from) as typeof query;
@@ -52,12 +54,7 @@ export const analyticsRepository = {
       query = query.lte("checkin_at", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch sessions in range: ${error.message}`);
-    }
-    return (data ?? []) as MinimalSessionRow[];
+    return await fetchAllPages(query, "Analytics: failed to fetch sessions in range") as MinimalSessionRow[];
   },
 
   /**
@@ -72,7 +69,8 @@ export const analyticsRepository = {
     let query = orgTable(request, "attendance_sessions")
       .select("id, employee_id, total_distance_km, total_duration_seconds")
       .eq("employee_id", employeeId)
-      .order("checkin_at", { ascending: false });
+      .order("checkin_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (from !== undefined) {
       query = query.gte("checkin_at", from) as typeof query;
@@ -81,12 +79,7 @@ export const analyticsRepository = {
       query = query.lte("checkin_at", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch user sessions: ${error.message}`);
-    }
-    return (data ?? []) as MinimalSessionRow[];
+    return await fetchAllPages(query, "Analytics: failed to fetch user sessions") as MinimalSessionRow[];
   },
 
   /**
@@ -124,7 +117,9 @@ export const analyticsRepository = {
     to: string | undefined,
   ): Promise<MinimalExpenseRow[]> {
     let query = orgTable(request, "expenses")
-      .select("amount, status");
+      .select("amount, status")
+      .order("submitted_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (from !== undefined) {
       query = query.gte("submitted_at", from) as typeof query;
@@ -133,12 +128,7 @@ export const analyticsRepository = {
       query = query.lte("submitted_at", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch expenses: ${error.message}`);
-    }
-    return (data ?? []) as MinimalExpenseRow[];
+    return await fetchAllPages(query, "Analytics: failed to fetch expenses") as MinimalExpenseRow[];
   },
 
   /**
@@ -176,7 +166,9 @@ export const analyticsRepository = {
   ): Promise<MinimalExpenseRow[]> {
     let query = orgTable(request, "expenses")
       .select("amount, status")
-      .eq("employee_id", employeeId);
+      .eq("employee_id", employeeId)
+      .order("submitted_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (from !== undefined) {
       query = query.gte("submitted_at", from) as typeof query;
@@ -185,12 +177,7 @@ export const analyticsRepository = {
       query = query.lte("submitted_at", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch user expenses: ${error.message}`);
-    }
-    return (data ?? []) as MinimalExpenseRow[];
+    return await fetchAllPages(query, "Analytics: failed to fetch user expenses") as MinimalExpenseRow[];
   },
 
   /**
@@ -214,7 +201,8 @@ export const analyticsRepository = {
       .select(
         "id, employee_id, total_distance_km, total_duration_seconds, employees!attendance_sessions_employee_id_fkey(name)",
       )
-      .order("checkin_at", { ascending: false });
+      .order("checkin_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (from !== undefined) {
       query = query.gte("checkin_at", from) as typeof query;
@@ -223,14 +211,7 @@ export const analyticsRepository = {
       query = query.lte("checkin_at", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(
-        `Analytics: failed to fetch sessions with employee names: ${error.message}`,
-      );
-    }
-    return (data ?? []) as SessionWithEmployeeRow[];
+    return await fetchAllPages(query, "Analytics: failed to fetch sessions with employee names") as SessionWithEmployeeRow[];
   },
 
   // ─── Phase 20: org_daily_metrics ──────────────────────────────────────────
@@ -254,11 +235,7 @@ export const analyticsRepository = {
       query = query.lte("date", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch org daily metrics: ${error.message}`);
-    }
+    const data = await fetchAllPages(query, "Analytics: failed to fetch org daily metrics");
 
     return ((data ?? []) as Array<Record<string, unknown>>).map((row) => ({
       date: row.date as string,
@@ -292,7 +269,8 @@ export const analyticsRepository = {
       .select(
         "employee_id, distance_km, duration_seconds, sessions, expenses_count, expenses_amount",
       )
-      .order("date", { ascending: false });
+      .order("date", { ascending: false })
+      .order("employee_id", { ascending: true });
 
     if (from !== undefined) {
       query = query.gte("date", from) as typeof query;
@@ -301,11 +279,7 @@ export const analyticsRepository = {
       query = query.lte("date", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch employee daily metrics: ${error.message}`);
-    }
+    const data = await fetchAllPages(query, "Analytics: failed to fetch employee daily metrics");
 
     // Group in memory by employee_id, summing all metric columns
     const map = new Map<string, {
@@ -349,7 +323,8 @@ export const analyticsRepository = {
   ): Promise<{ totalSessions: number; totalDistanceKm: number; totalDurationSeconds: number }> {
     let query = orgTable(request, "employee_daily_metrics")
       .select("sessions, distance_km, duration_seconds")
-      .eq("employee_id", employeeId);
+      .eq("employee_id", employeeId)
+      .order("date", { ascending: true });
 
     if (from !== undefined) {
       query = query.gte("date", from) as typeof query;
@@ -358,11 +333,7 @@ export const analyticsRepository = {
       query = query.lte("date", to) as typeof query;
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw new Error(`Analytics: failed to fetch user metrics: ${error.message}`);
-    }
+    const data = await fetchAllPages(query, "Analytics: failed to fetch user metrics");
 
     let totalSessions = 0;
     let totalDistanceKm = 0;

@@ -18,6 +18,9 @@ jobs:
 
   detect-changes:
     name: Detect Changed Paths
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -34,7 +37,10 @@ jobs:
               - 'tests/**'
               - 'package.json'
               - 'package-lock.json'
-              - 'tsconfig.json'
+              - 'tsconfig*.json'
+              - 'supabase/migrations/**'
+              - 'healthcheck.js'
+              - '.dockerignore'
               - 'vitest.config.ts'
               - 'Dockerfile'
               - 'scripts/**'
@@ -161,7 +167,10 @@ jobs:
           npm audit --omit=dev --audit-level=high
       - name: Replay forward migrations in isolated PostgreSQL
         if: needs.detect-changes.outputs.api == 'true'
-        run: node scripts/test-migration-replay.mjs
+        run: node scripts/test-migration-replay.mjs && node scripts/test-field-operations-sql.mjs
+      - name: Exercise deploy recovery with isolated Docker fixtures
+        if: needs.detect-changes.outputs.api == 'true'
+        run: bash tests/integration/deploy-recovery.sh
       - name: Tests (unit + integration)
         if: needs.detect-changes.outputs.api == 'true'
         run: npm test
@@ -179,11 +188,22 @@ jobs:
             --pull \
             --target production \
             --build-arg CACHE_BUSTER=${{ hashFiles('**/package-lock.json') }} \
-            --cache-from=type=gha,scope=pr \
-            --cache-to=type=gha,mode=max,scope=pr \
             -t fieldtrack-api:ci-validation \
             -f Dockerfile \
             .
+
+      - name: Scan container image for high and critical vulnerabilities
+        if: needs.detect-changes.outputs.api == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: fieldtrack-api:ci-validation
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: "1"
+          format: table
 
       - name: Guard — no in-container curl via docker exec
         if: needs.detect-changes.outputs.api == 'true'
@@ -315,56 +335,6 @@ jobs:
           docker rmi fieldtrack-api:ci-validation
 
   # ---------------------------------------------------------------------------
-  # JOB: codeql-lite
-  #
-  # Lightweight CodeQL security scan — runs in PARALLEL with api-ci.
-  # Uses security-extended queries (OWASP Top-10 class) for fast PR feedback.
-  # This job is REQUIRED in branch protection; PRs cannot merge until it passes.
-  #
-  # Job name "codeql-lite" is the required status check identifier.
-  # Branch protection setting: "PR Validation / codeql-lite"
-  # ---------------------------------------------------------------------------
-  codeql-lite:
-    name: CodeQL Lite (Security Scan)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: ["javascript"]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Setup Node.js (match production)
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build API (enables data-flow tracing)
-        run: npm run build || true
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
-        with:
-          languages: ${{ matrix.language }}
-          queries: security-extended
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v4
-        with:
-          category: "codeql-lite"
-
-  # ---------------------------------------------------------------------------
   # JOB: production-simulation
   #
   # Validates the image behaves correctly under production-like conditions:
@@ -442,8 +412,6 @@ jobs:
             --target production \
             --build-arg NODE_ENV=production \
             --build-arg CACHE_BUSTER=${{ hashFiles('**/package-lock.json') }} \
-            --cache-from=type=gha,scope=production \
-            --cache-to=type=gha,mode=max,scope=production \
             -t fieldtrack-api:sim \
             -f Dockerfile \
             .

@@ -32,6 +32,11 @@ const sessionResponseSchema = z.object({
  * ADMIN-only routes use the requireRole middleware.
  */
 export async function attendanceRoutes(app: FastifyInstance): Promise<void> {
+  app.get<{ Params: { sessionId: string } }>("/attendance/sessions/:sessionId", {
+    schema: { tags: ["attendance"], params: z.object({ sessionId: z.string().uuid() }) },
+    preValidation: [authenticate],
+  }, attendanceController.getSessionById);
+
   app.post("/attendance/selfie-challenge", {
     preValidation: [authenticate, requireRole("EMPLOYEE")],
     config: { rateLimit: { max: 10, timeWindow: 60_000 } },

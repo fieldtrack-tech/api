@@ -1,6 +1,6 @@
 name: Auto PR (beta → master)
 # Creates or updates the release PR from beta to master.
-# Enables auto-merge so GitHub merges the PR when all checks pass.
+# Request auto-merge only when master reports required status checks.
 
 on:
   push:
@@ -18,17 +18,19 @@ jobs:
   auto-pr:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Skip [skip-ci] commits (e.g. sync-beta back-merges) to prevent loops
-    if: "!contains(github.event.head_commit.message, '[skip-ci]')"
+    if: "!github.event.deleted && !contains(github.event.head_commit.message, '[skip-ci]')"
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate PAT exists
+        env:
+          GH_TOKEN: ${{ secrets.FIELDTRACK_PAT }}
         run: |
-          if [ -z "${{ secrets.FIELDTRACK_PAT }}" ]; then
+          if [ -z "$GH_TOKEN" ]; then
             echo "::error::FIELDTRACK_PAT secret is not set"
             exit 1
           fi
@@ -44,24 +46,22 @@ jobs:
             --state open \
             --json number \
             --jq '.[0].number // ""')
-          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Generate commit summary
         id: summary
         run: |
-          git fetch origin master
           COMMITS=$(git log origin/master..HEAD \
             --no-merges \
             --pretty=format:"- %s" \
-            | awk '!seen[$0]++' \
-            | head -20)
+            | awk '!seen[$0]++ && count++ < 20')
 
           if [ -z "$COMMITS" ]; then
-            echo "empty=true" >> $GITHUB_OUTPUT
+            echo "empty=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "empty=false" >> $GITHUB_OUTPUT
+          echo "empty=false" >> "$GITHUB_OUTPUT"
           printf "%s\n" "$COMMITS" > commits.txt
 
       - name: Create PR
@@ -106,7 +106,7 @@ jobs:
           gh pr view "$PR" --json body -q .body > old_body.txt
 
           awk '/<!-- AUTO-GENERATED:START -->/{exit} {print}' old_body.txt > before.txt
-          awk 'f;/<!-- AUTO-GENERATED:END -->/{f=1}' old_body.txt | tail -n +2 > after.txt
+          awk 'f;/<!-- AUTO-GENERATED:END -->/{f=1}' old_body.txt > after.txt
 
           echo "<!-- AUTO-GENERATED:START -->" > block.txt
           cat commits.txt >> block.txt
@@ -122,9 +122,17 @@ jobs:
           fi
 
       - name: Enable auto-merge
+        if: steps.summary.outputs.empty != 'true'
         env:
           GH_TOKEN: ${{ secrets.FIELDTRACK_PAT }}
         run: |
+          checks=$(gh api "repos/$GITHUB_REPOSITORY/branches/master" \
+            --jq '.protection.required_status_checks.contexts | length')
+          if [[ "$checks" == 0 ]]; then
+            echo "::warning::No required status checks reported for master. Leaving the release PR open for review."
+            exit 0
+          fi
+
           PR=$(gh pr list \
             --base master \
             --head beta \
@@ -142,6 +150,7 @@ jobs:
           gh pr merge "$PR" \
             --auto \
             --squash \
-            --delete-branch=false || true
+            --match-head-commit "$GITHUB_SHA" \
+            --delete-branch=false
 
-          echo "✓ Auto-merge enabled"
+          echo "GitHub accepted the merge request for PR #$PR."

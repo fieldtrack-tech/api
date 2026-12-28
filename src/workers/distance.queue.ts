@@ -59,6 +59,24 @@ function getDistanceFailedQueue(): Queue<DistanceFailedJobData, void, "dead-lett
  */
 export async function enqueueDistanceJob(sessionId: string): Promise<void> {
   const queue = getDistanceQueue();
+
+  // BullMQ deduplicates add() by jobId even when that job is retained in the
+  // failed set. Explicitly retry retained failures, otherwise the caller could
+  // believe recovery succeeded while the job remained permanently failed.
+  const existing = await queue.getJob(sessionId);
+  if (existing) {
+    const state = await existing.getState();
+    if (state === "failed") {
+      await existing.retry("failed");
+      if (await existing.getState() === "failed") {
+        throw new Error(`Distance job ${sessionId} was not schedulable after retry (state=failed)`);
+      }
+      return;
+    }
+    if (state === "completed") await existing.remove();
+    else if (state !== "unknown") return;
+  }
+
   const [waiting, delayed] = await Promise.all([
     queue.getWaitingCount(),
     queue.getDelayedCount(),
@@ -71,11 +89,17 @@ export async function enqueueDistanceJob(sessionId: string): Promise<void> {
     throw new QueueOverloadedError("distance-engine", queueDepth, env.MAX_QUEUE_DEPTH);
   }
 
-  await getDistanceQueue().add(
+  const scheduled = await queue.add(
     "recalculate",
     { sessionId },
     { jobId: sessionId },
   );
+
+  // A fast worker can finish and auto-remove a job before this check ("unknown").
+  // Only a retained failure means BullMQ deduplicated against unscheduled work.
+  if (await scheduled.getState() === "failed") {
+    throw new Error(`Distance job ${sessionId} was not schedulable after enqueue`);
+  }
 }
 
 /**

@@ -25,9 +25,17 @@ An image rollback does not reverse database migrations.
 2. Deploy script pulls image and performs blue-green deployment
 3. After successful deployment → prepends "a4f91c2" to .deploy_history
 4. History maintains last 5 deployments
-5. If deployment fails → `deploy.sh --rollback --auto` is triggered by CI
-6. Rollback redeploys previous image using `deploy.sh <sha>`
+5. A failed switch restores the saved nginx config within the same locked invocation
+6. Explicit --rollback redeploys the previous successful image (history line 2)
 ```
+
+CI does not roll back a healthy image after a secret, SSH or preflight failure.
+The VPS script verifies the prior route or first-deploy maintenance response
+before reporting restoration. If the old slot is unhealthy, a normal deploy
+can reinstall history line 1 once, because the failed candidate was never
+recorded. `DEPLOY_FAILED_ROLLBACK` still fails the release. For
+`DEPLOY_FAILED_FATAL`, inspect nginx, the slot files and both containers
+before intervening; a potentially serving candidate may have been retained.
 
 ### Deployment Tracking
 
@@ -120,7 +128,7 @@ Rollback script validates deployment history before proceeding:
 
 ### 2. Interactive Confirmation
 
-Rollback requires explicit user confirmation to prevent accidental rollbacks.
+Manual rollback prompts for confirmation unless `--auto` is explicitly supplied.
 
 ### 3. Health Check Validation
 
@@ -181,17 +189,14 @@ docker exec nginx nginx -s reload
 
 ### GitHub Actions Workflow
 
-```yaml
-- name: Deploy to VPS
-  run: |
-    ssh ${{ secrets.DO_USER }}@${{ secrets.DO_HOST }} \
-      "cd \"$HOME/api\" && \
-       ./scripts/deploy.sh ${{ env.SHA_SHORT }}"
-```
+The `deploy` job in `.github/workflows/deploy.yml` runs the readiness check
+and `./scripts/deploy.sh <full SHA>` in one SSH session. There is no second
+SSH job that guesses which release to restore.
 
 ### Deployment History
 
-Every CI deployment automatically updates `.deploy_history`:
+Successful releases prepend their SHA unless it is already first. No-op
+deployments and failed candidates do not advance `.deploy_history`:
 
 ```
 Commit a4f91c2 → Deploy → .deploy_history = ["a4f91c2"]
@@ -255,8 +260,9 @@ Error response from daemon: manifest for ghcr.io/fieldtrack-tech/api:abc123 not 
 - **Rollback time:** variable; no measured recovery-time guarantee in this audit.
 - **Health check:** up to 40 HTTP attempts with jitter, plus independent Docker health and stabilization checks.
 - **Availability goal:** the old API slot remains until the replacement is healthy.
-  Infra nginx sync/watchdog recreates the proxy, so workspace-wide zero downtime
-  cannot be guaranteed merely by the blue-green API script.
+  The watchdog skips unchanged healthy routing; explicit infra changes may still
+  recreate the proxy. Workspace-wide zero downtime is not established by source
+  checks alone.
 
 ## Security Considerations
 
@@ -268,17 +274,20 @@ Error response from daemon: manifest for ghcr.io/fieldtrack-tech/api:abc123 not 
    managed under `FIELDTRACK_STATE_DIR` (default `/var/lib/fieldtrack`, with a
    `$DEPLOY_ROOT/.fieldtrack` fallback).
 
-Coordinate API deployments with infra watchdog/config changes: they currently
-write the same live nginx file without a shared cross-repository lock. If the
-release changes SQL/client contracts, verify the old image remains compatible
-before rollback. Do not execute destructive SQL simply because an image failed.
+API deployment and infra sync/watchdog now share
+`$INFRA_ROOT/nginx/live/.fieldtrack-routing.lock`; configure the same
+`FIELDTRACK_ROUTING_LOCK_FILE` override in both if needed. This serialization is
+not yet tested during a real deploy/rollback overlap. If a release changes
+SQL/client contracts, verify the old image remains compatible before rollback.
+Do not execute destructive SQL simply because an image failed.
 
 ## Future Enhancements
 
 Potential improvements (not currently implemented):
 
 - Rollback to specific history entry (e.g., rollback to entry 3)
-- Shared API/infra deployment locking and non-disruptive proxy reloads
+- Runtime overlap/rollback tests for the shared API/infra routing lock
+- Non-disruptive proxy apply behavior for real infra configuration changes
 - Deployment metadata (timestamp, deployer, commit message)
 - Rollback notifications (Slack, email)
 - Deployment audit log with full details

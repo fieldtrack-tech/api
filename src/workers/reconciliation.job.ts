@@ -21,6 +21,10 @@
 
 import type { FastifyInstance } from "fastify";
 import { supabaseServiceClient as supabase } from "../config/supabase.js";
+import {
+  snapshotReconciliationLastSuccessSeconds,
+  snapshotReconciliationRunsTotal,
+} from "../plugins/prometheus.js";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -29,26 +33,38 @@ const RECONCILE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 // ─── Job ─────────────────────────────────────────────────────────────────────
 
 export function startReconciliationJob(app: FastifyInstance): void {
+  let running = false;
   const run = async (): Promise<void> => {
+    if (running) {
+      app.log.warn("reconciliation-job: previous run still in progress; skipping this interval");
+      return;
+    }
+    running = true;
     const t0 = Date.now();
     try {
       const { data, error } = await supabase.rpc("reconcile_snapshot_tables");
       if (error) {
+        snapshotReconciliationRunsTotal.labels("failed").inc();
         app.log.error(
           { error: error.message },
           "reconciliation-job: reconcile_snapshot_tables() failed",
         );
         return;
       }
+      snapshotReconciliationLastSuccessSeconds.set(Date.now() / 1000);
+      snapshotReconciliationRunsTotal.labels("success").inc();
       app.log.info(
         { durationMs: Date.now() - t0, rows: data },
         "reconciliation-job: snapshot tables reconciled",
       );
     } catch (err: unknown) {
+      snapshotReconciliationRunsTotal.labels("failed").inc();
       app.log.error(
         { error: String(err) },
         "reconciliation-job: unexpected error during reconciliation",
       );
+    } finally {
+      running = false;
     }
   };
 
@@ -60,8 +76,9 @@ export function startReconciliationJob(app: FastifyInstance): void {
     void run();
   }, RECONCILE_INTERVAL_MS);
 
-  // Unref so the timer never prevents graceful shutdown.
   timer.unref();
+  // Scheduled jobs start after listen(), when Fastify hooks can no longer be added.
+  app.server.once("close", () => clearInterval(timer));
 
   app.log.info(
     { intervalMs: RECONCILE_INTERVAL_MS },

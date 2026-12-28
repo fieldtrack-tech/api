@@ -34,6 +34,7 @@ import { redisConnectionOptions } from "../config/redis.js";
 import { supabaseServiceClient as supabase } from "../config/supabase.js";
 import type { SnapshotJobData } from "./snapshot.queue.js";
 import { moveSnapshotToDeadLetter } from "./snapshot.queue.js";
+import { fetchAllPages } from "../utils/exhaustive-pagination.js";
 
 // ─── Guard ────────────────────────────────────────────────────────────────────
 
@@ -52,45 +53,37 @@ const SLOW_JOB_MS = 200;
  * Full-recompute strategy: reads aggregate values and sets them — never
  * increments — so the result is deterministic regardless of retry count.
  *
- * Only errors that truly block the snapshot update are re-thrown.
- * If the daily_metrics aggregate is missing (worker ran before analytics job)
- * we still write whatever is available; the next CHECK_OUT will fix it.
+ * Reads all source rows in stable pages so the REST row cap cannot silently
+ * truncate lifetime aggregates. Query failures abort the job rather than
+ * publishing partial totals; BullMQ retries and reconciliation can recover.
  */
 async function recomputeMetricsSnapshot(
   employeeId: string,
   organizationId: string,
-  app: FastifyInstance,
 ): Promise<void> {
-  const [metricsResult, expensesResult] = await Promise.all([
-    supabase
-      .from("employee_daily_metrics")
-      .select("sessions, distance_km, duration_seconds")
-      .eq("employee_id", employeeId)
-      .eq("organization_id", organizationId),
-
-    supabase
-      .from("expenses")
-      .select("amount")
-      .eq("employee_id", employeeId)
-      .eq("organization_id", organizationId)
-      .eq("status", "APPROVED"),
+  const [metrics, approvedExpenses] = await Promise.all([
+    fetchAllPages(
+      supabase
+        .from("employee_daily_metrics")
+        .select("sessions, distance_km, duration_seconds")
+        .eq("employee_id", employeeId)
+        .eq("organization_id", organizationId)
+        .order("date", { ascending: true }),
+      "snapshot-worker: failed to fetch daily metrics",
+    ),
+    fetchAllPages(
+      supabase
+        .from("expenses")
+        .select("amount")
+        .eq("employee_id", employeeId)
+        .eq("organization_id", organizationId)
+        .eq("status", "APPROVED")
+        .order("id", { ascending: true }),
+      "snapshot-worker: failed to fetch approved expenses",
+    ),
   ]);
 
-  if (metricsResult.error) {
-    app.log.warn(
-      { employeeId, error: metricsResult.error.message },
-      "snapshot-worker: failed to fetch daily_metrics for snapshot recompute",
-    );
-    // Don't throw — partial update is better than no update.
-  }
-  if (expensesResult.error) {
-    app.log.warn(
-      { employeeId, error: expensesResult.error.message },
-      "snapshot-worker: failed to fetch approved expenses for snapshot recompute",
-    );
-  }
-
-  const metrics = (metricsResult.data ?? []) as Array<{
+  const typedMetrics = metrics as Array<{
     sessions: number;
     distance_km: number;
     duration_seconds: number;
@@ -99,14 +92,16 @@ async function recomputeMetricsSnapshot(
   let totalSessions = 0;
   let totalDurationSeconds = 0;
   let totalDistanceKm = 0;
-  for (const row of metrics) {
+  for (const row of typedMetrics) {
     totalSessions += row.sessions ?? 0;
     totalDurationSeconds += row.duration_seconds ?? 0;
     totalDistanceKm += row.distance_km ?? 0;
   }
 
-  const approvedExpenses = (expensesResult.data ?? []) as Array<{ amount: number }>;
-  const totalExpenses = approvedExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
+  const totalExpenses = (approvedExpenses as Array<{ amount: number }>).reduce(
+    (sum, expense) => sum + Number(expense.amount),
+    0,
+  );
 
   const { error: upsertErr } = await supabase
     .from("employee_metrics_snapshot")
@@ -140,77 +135,27 @@ async function refreshEmployeeTracking(data: { employeeId: string; organizationI
   if (error) throw new Error(`Failed to refresh employee tracking: ${error.message}`);
 }
 
-async function handleCheckIn(
-  data: Extract<SnapshotJobData, { type: "CHECK_IN" }>,
-  app: FastifyInstance,
+async function handleExpense(
+  data: Extract<SnapshotJobData, { type: "EXPENSE_CREATED" | "EXPENSE_APPROVED" | "EXPENSE_REJECTED" }>,
 ): Promise<void> {
-  await refreshEmployeeTracking(data);
-  await recomputeMetricsSnapshot(data.employeeId, data.organizationId, app);
-}
+  // Refresh from the locked source row, so delayed/retried jobs cannot restore
+  // a pending projection after the expense was already approved or rejected.
+  const { error } = await supabase.rpc("refresh_pending_expense_snapshot", {
+    p_expense_id: data.expenseId,
+  });
+  if (error) throw new Error(`snapshot-worker [${data.type}] refresh failed: ${error.message}`);
 
-async function handleCheckOut(
-  data: Extract<SnapshotJobData, { type: "CHECK_OUT" }>,
-  app: FastifyInstance,
-): Promise<void> {
-  await refreshEmployeeTracking(data);
-  await recomputeMetricsSnapshot(data.employeeId, data.organizationId, app);
-}
-
-async function handleExpenseCreated(
-  data: Extract<SnapshotJobData, { type: "EXPENSE_CREATED" }>,
-  _app: FastifyInstance,
-): Promise<void> {
-  // Insert row into pending_expenses.  ON CONFLICT DO NOTHING makes this safe
-  // to retry if the row already exists from a previous attempt.
-  const { error } = await supabase
-    .from("pending_expenses")
-    .upsert(
-      {
-        id:              data.expenseId,
-        organization_id: data.organizationId,
-        employee_id:     data.employeeId,
-        amount:          data.amount,
-        submitted_at:    data.submittedAt,
-      },
-      { onConflict: "id", ignoreDuplicates: true },
-    );
-
-  if (error) {
-    throw new Error(`snapshot-worker [EXPENSE_CREATED] insert failed: ${error.message}`);
-  }
-}
-
-async function handleExpenseResolved(
-  data: Extract<SnapshotJobData, { type: "EXPENSE_APPROVED" | "EXPENSE_REJECTED" }>,
-  app: FastifyInstance,
-): Promise<void> {
-  // 1. Remove from pending_expenses (safe if already gone)
-  const { error: deleteErr } = await supabase
-    .from("pending_expenses")
-    .delete()
-    .eq("id", data.expenseId);
-
-  if (deleteErr) {
-    // Row may already be absent from a previous attempt — log and continue.
-    app.log.warn(
-      { expenseId: data.expenseId, error: deleteErr.message },
-      "snapshot-worker [EXPENSE_RESOLVED]: pending_expenses delete error (non-fatal)",
-    );
-  }
-
-  // 2. Recompute cumulative metrics only on approval (total_expenses is
-  //    sum of approved amounts; rejections don't change it).
   if (data.type === "EXPENSE_APPROVED") {
-    await recomputeMetricsSnapshot(data.employeeId, data.organizationId, app);
+    await recomputeMetricsSnapshot(data.employeeId, data.organizationId);
   }
 }
 
 // ─── Worker Factory ───────────────────────────────────────────────────────────
 
-export function startSnapshotWorker(app: FastifyInstance): void {
+export function startSnapshotWorker(app: FastifyInstance): Worker | null {
   if (workerStarted) {
     app.log.warn("snapshot-worker already started — skipping duplicate start");
-    return;
+    return null;
   }
 
   const worker = new Worker<SnapshotJobData>(
@@ -221,20 +166,17 @@ export function startSnapshotWorker(app: FastifyInstance): void {
 
       switch (data.type) {
         case "CHECK_IN":
-          await handleCheckIn(data, app);
-          break;
         case "CHECK_OUT":
-          await handleCheckOut(data, app);
+          await refreshEmployeeTracking(data);
+          await recomputeMetricsSnapshot(data.employeeId, data.organizationId);
           break;
         case "LOCATION_UPDATE":
           await refreshEmployeeTracking(data);
           break;
         case "EXPENSE_CREATED":
-          await handleExpenseCreated(data, app);
-          break;
         case "EXPENSE_APPROVED":
         case "EXPENSE_REJECTED":
-          await handleExpenseResolved(data, app);
+          await handleExpense(data);
           break;
         default: {
           // Exhaustive check — TypeScript will error if a new type is added
@@ -267,7 +209,7 @@ export function startSnapshotWorker(app: FastifyInstance): void {
 
   worker.on("failed", async (job, err) => {
     if (!job) return;
-    const isExhausted = (job.attemptsMade ?? 0) >= (job.opts?.attempts ?? 5);
+    const isExhausted = job.finishedOn != null;
     app.log.error(
       {
         jobId:        job.id,
@@ -294,5 +236,7 @@ export function startSnapshotWorker(app: FastifyInstance): void {
   });
 
   workerStarted = true;
+  worker.on("closed", () => { workerStarted = false; });
   app.log.info("snapshot-worker started (queue: snapshot-engine, concurrency: 5)");
+  return worker;
 }

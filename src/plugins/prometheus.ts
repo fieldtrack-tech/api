@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from "fastify";
 import client from "prom-client";
 import { trace, context } from "@opentelemetry/api";
 import { env } from "../config/env.js";
+import { supabaseServiceClient } from "../config/supabase.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -213,6 +214,20 @@ export const retryIntentCreatedTotal = new client.Counter({
   registers: [register],
 });
 
+/** Last successful global snapshot reconciliation, exported as Unix seconds. */
+export const snapshotReconciliationLastSuccessSeconds = new client.Gauge({
+  name: "snapshot_reconciliation_last_success_timestamp_seconds",
+  help: "Unix timestamp of the last successful snapshot reconciliation run",
+  registers: [register],
+});
+
+export const snapshotReconciliationRunsTotal = new client.Counter({
+  name: "snapshot_reconciliation_runs_total",
+  help: "Snapshot reconciliation runs by outcome",
+  labelNames: ["status"],
+  registers: [register],
+});
+
 // ─── Distance Worker Metrics ───────────────────────────────────────────────────
 
 /**
@@ -301,6 +316,33 @@ export const webhookRetriesTotal = new client.Counter({
   registers: [register],
 });
 
+async function refreshQueueDepths(): Promise<void> {
+  const [{ distanceQueue, distanceFailedQueue }, { analyticsQueue, analyticsFailedQueue }] =
+    await Promise.all([import("../workers/distance.queue.js"), import("../workers/analytics.queue.js")]);
+  const [distance, analytics, distanceDLQ, analyticsDLQ] = await Promise.all([
+    distanceQueue.getWaitingCount(),
+    analyticsQueue.getWaitingCount(),
+    distanceFailedQueue.count(),
+    analyticsFailedQueue.count(),
+  ]);
+  queueDepthGauge.labels("distance-engine").set(distance);
+  queueDepthGauge.labels("analytics").set(analytics);
+  dlqSizeGauge.labels("distance-engine").set(distanceDLQ);
+  dlqSizeGauge.labels("analytics").set(analyticsDLQ);
+}
+
+async function refreshRetryIntents(status: "pending" | "dead"): Promise<void> {
+  const { count, error } = await supabaseServiceClient
+    .from("queue_retry_intents")
+    .select("id", { count: "exact", head: true })
+    .eq("status", status);
+  if (error || count === null || !Number.isSafeInteger(count) || count < 0) {
+    throw new Error(`Cannot count ${status} retry intents: ${error?.message ?? "invalid count"}`);
+  }
+  const gauge = status === "pending" ? retryIntentsPendingGauge : retryIntentsDeadGauge;
+  gauge.set(count);
+}
+
 const prometheusPlugin: FastifyPluginAsync = async (fastify) => {
   fastify.addHook("onRequest", async (request) => {
     request.startTime = process.hrtime();
@@ -355,50 +397,7 @@ const prometheusPlugin: FastifyPluginAsync = async (fastify) => {
     httpRequestsInFlight.dec();
   });
 
-  fastify.addHook("onError", async (request) => {
-    if (request.startTime) {
-      httpRequestsInFlight.dec();
-    }
-  });
-
   fastify.get("/metrics", async (request, reply) => {
-    // Populate queue metrics at scrape time
-    try {
-      const { distanceQueue, distanceFailedQueue } = await import("../workers/distance.queue.js");
-      const { analyticsQueue, analyticsFailedQueue } = await import("../workers/analytics.queue.js");
-      const { supabaseServiceClient } = await import("../config/supabase.js");
-
-      // Get queue depths
-      const [distanceDepth, analyticsDepth, distanceDLQDepth, analyticsDLQDepth] = await Promise.all([
-        distanceQueue.getWaitingCount(),
-        analyticsQueue.getWaitingCount(),
-        distanceFailedQueue.count(),
-        analyticsFailedQueue.count(),
-      ]);
-
-      queueDepthGauge.labels("distance-engine").set(distanceDepth);
-      queueDepthGauge.labels("analytics").set(analyticsDepth);
-      dlqSizeGauge.labels("distance-engine").set(distanceDLQDepth);
-      dlqSizeGauge.labels("analytics").set(analyticsDLQDepth);
-
-      // Get retry intent counts
-      const { data: pendingData } = await supabaseServiceClient
-        .from("queue_retry_intents")
-        .select("id", { count: "exact" })
-        .eq("status", "pending");
-
-      const { data: deadData } = await supabaseServiceClient
-        .from("queue_retry_intents")
-        .select("id", { count: "exact" })
-        .eq("status", "dead");
-
-      retryIntentsPendingGauge.set(pendingData?.length ?? 0);
-      retryIntentsDeadGauge.set(deadData?.length ?? 0);
-    } catch {
-      // Silently fail metric population — do not block scrape
-      // Metrics will retain their last known values
-    }
-
     // Require a shared secret token when one is configured.
     // In development (token undefined) the endpoint remains open.
     if (env.METRICS_SCRAPE_TOKEN !== undefined) {
@@ -406,6 +405,17 @@ const prometheusPlugin: FastifyPluginAsync = async (fastify) => {
       if (authHeader !== `Bearer ${env.METRICS_SCRAPE_TOKEN}`) {
         await reply.status(401).send("Unauthorized");
         return;
+      }
+    }
+    // Keep the last good reading for a failed source without delaying unrelated queries.
+    const readings = await Promise.allSettled([
+      refreshQueueDepths(),
+      refreshRetryIntents("pending"),
+      refreshRetryIntents("dead"),
+    ]);
+    for (const reading of readings) {
+      if (reading.status === "rejected") {
+        request.log.warn({ err: reading.reason }, "Could not refresh queue metrics");
       }
     }
     reply.header("Content-Type", register.contentType);

@@ -40,7 +40,11 @@ vi.mock("../../../src/modules/expenses/expenses.repository.js", () => ({
 
 vi.mock("../../../src/config/supabase.js", () => ({
   supabaseServiceClient: {
-    from: vi.fn().mockReturnThis(),
+    from: vi.fn(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { id: "active-employee" }, error: null }),
+    })),
     storage: {
       from: vi.fn().mockReturnThis(),
       createSignedUploadUrl: vi.fn(),

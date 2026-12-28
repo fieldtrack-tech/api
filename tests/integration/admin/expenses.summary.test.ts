@@ -42,7 +42,7 @@ import {
   TEST_EMPLOYEE_ID,
 } from "../../setup/test-server.js";
 import { expensesRepository } from "../../../src/modules/expenses/expenses.repository.js";
-import type { EmployeeExpenseSummary } from "@fieldtrack/types";
+import type { EmployeeExpenseSummary } from "../../../src/types/shared.js";
 
 // ─── Shared fixtures ──────────────────────────────────────────────────────────
 

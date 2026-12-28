@@ -137,12 +137,13 @@ High-level flow:
 
 1. `validate`: CodeQL result gate for workflow-run deployments, contracts, bootstrap, typecheck and tests
 2. `build-push`: build the digest-pinned distroless image, check TLS and push SHA tags to GHCR
-3. `deploy`: VPS preflight, blue-green switch and health checks
-4. `rollback`: phase-aware recovery on deployment failure
+3. `deploy`: VPS preflight, blue-green switch, health checks and recovery under one routing lock
+4. `sync-beta`: fast-forward an existing `beta` branch only after deployment succeeds
 
-Manual workflow dispatch does not run the workflow-run CodeQL gate. The current
-production workflow has no blocking dependency/image vulnerability scan; PR
-`npm audit` failures are warning-only. Review security separately before release.
+Manual workflow dispatch skips the `workflow_run` event check but still requires
+a successful CodeQL deep scan for the exact `master` SHA. The deployment
+workflow also blocks on `npm audit --omit=dev --audit-level=high` and a Trivy
+scan of the production image for HIGH/CRITICAL vulnerabilities.
 
 Liveness gate is `/health` (not `/ready`).
 

@@ -17,7 +17,6 @@ vi.mock("../../../src/modules/attendance/attendance.repository.js", () => ({
     findSessionsByOrg: vi.fn(),
     validateSessionActive: vi.fn(),
     getSessionCheckinAt: vi.fn(),
-    upsertLatestSession: vi.fn().mockResolvedValue(undefined),
     updateLatestSessionDistance: vi.fn().mockResolvedValue(undefined),
   },
 }));

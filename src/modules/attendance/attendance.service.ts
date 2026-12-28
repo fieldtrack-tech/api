@@ -49,14 +49,6 @@ export const attendanceService = {
     await attendanceSelfieService.validate(request, camera);
     const session = await attendanceRepository.createSession(request, employeeId, camera);
 
-    // Keep snapshot table in sync — fire-and-forget so check-in latency is unaffected
-    attendanceRepository
-      .upsertLatestSession(request.organizationId, employeeId, session)
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        request.log.warn({ sessionId: session.id, error: msg }, "Failed to upsert latest session snapshot after check-in");
-      });
-
     // feat-1: enqueue snapshot update (fire-and-forget, non-blocking)
     enqueueCheckIn({
       employeeId,
@@ -112,14 +104,6 @@ export const attendanceService = {
       "Employee checked out",
     );
     const closedSession = await attendanceRepository.closeSession(request, openSession.id);
-
-    // Keep snapshot table in sync — fire-and-forget so check-out latency is unaffected
-    attendanceRepository
-      .upsertLatestSession(request.organizationId, employeeId, closedSession)
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        request.log.warn({ sessionId: closedSession.id, error: msg }, "Failed to upsert latest session snapshot after check-out");
-      });
 
     // feat-1: enqueue snapshot update (fire-and-forget, non-blocking)
     enqueueCheckOut({
@@ -247,6 +231,11 @@ export const attendanceService = {
     const employeeId = request.employeeId;
     if (!employeeId) return { data: [], total: 0 };
     return attendanceRepository.findSessionsByUser(request, employeeId, page, limit, status);
+  },
+
+  async getSessionById(request: FastifyRequest, sessionId: string): Promise<AttendanceSession | null> {
+    const session = await attendanceRepository.getSessionById(request, sessionId);
+    return session;
   },
 
   async getOrgSessions(

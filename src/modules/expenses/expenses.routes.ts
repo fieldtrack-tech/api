@@ -181,9 +181,7 @@ export async function expensesRoutes(app: FastifyInstance): Promise<void> {
         const query = request.query as Record<string, string | undefined>;
         const employeeId = query.employee_id;
 
-        // Fetch all matching expenses (no pagination for export)
-        const result = await expensesRepository.findExpensesByOrg(request, 1, 10_000, employeeId);
-        const rows = result.data;
+        const rows = await expensesRepository.findAllExpensesByOrg(request, employeeId);
 
         const HEADERS = [
           "id", "employee_code", "employee_name",

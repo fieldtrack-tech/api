@@ -36,7 +36,7 @@ import {
   TEST_SESSION_ID,
 } from "../../setup/test-server.js";
 import { supabaseServiceClient as supabase } from "../../../src/config/supabase.js";
-import type { EmployeeMapMarker } from "@fieldtrack/types";
+import type { EmployeeMapMarker } from "../../../src/types/shared.js";
 
 // ─── Shared fixtures ──────────────────────────────────────────────────────────
 

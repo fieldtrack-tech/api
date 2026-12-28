@@ -5,6 +5,7 @@ import type { Employee } from "../../types/db.js";
 import type { CreateEmployeeBody, UpdateEmployeeBody, EmployeeListQuery } from "./employees.schema.js";
 import { BadRequestError } from "../../utils/errors.js";
 import { computeActivityStatus } from "../../utils/activity.js";
+import { fetchAllPages } from "../../utils/exhaustive-pagination.js";
 
 const EMPLOYEE_COLS =
   "id, organization_id, user_id, name, employee_code, employee_number, phone, is_active, last_activity_at, created_at, updated_at";
@@ -25,6 +26,10 @@ export const employeesRepository = {
     request: FastifyRequest,
     body: CreateEmployeeBody,
   ): Promise<Employee> {
+    if (body.user_id) {
+      await this.assertLinkableUser(request, body.user_id);
+    }
+
     const code = body.employee_code ?? await nextEmployeeCode();
 
     const { data, error } = await supabase
@@ -53,6 +58,36 @@ export const employeesRepository = {
       throw new Error(`Failed to create employee: ${error.message}`);
     }
     return data as Employee;
+  },
+
+  /** Resolve only an employee-role user owned by the requesting organization. */
+  async findLinkableUser(
+    request: FastifyRequest,
+    userId: string,
+  ): Promise<{ id: string; organization_id: string; role: string } | null> {
+    const { data, error } = await supabase
+      .from("users")
+      .select("id, organization_id, role")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to validate employee user link: ${error.message}`);
+    }
+
+    const user = data as { id: string; organization_id: string; role: string } | null;
+    return user && user.organization_id === request.organizationId && user.role === "EMPLOYEE"
+      ? user
+      : null;
+  },
+
+  async assertLinkableUser(request: FastifyRequest, userId: string): Promise<void> {
+    if (!(await this.findLinkableUser(request, userId))) {
+      throw new BadRequestError(
+        "user_id must belong to this organization and have the EMPLOYEE role",
+        "INVALID_EMPLOYEE_USER_LINK",
+      );
+    }
   },
 
   /** Paginated list of employees for the org, with optional name search and status filter. */
@@ -300,11 +335,12 @@ export const employeesRepository = {
         .select(
           `is_checked_in, last_check_in_at, last_check_out_at,
            last_latitude, last_longitude, last_location_at, updated_at,
-           employees!employee_last_state_employee_id_fkey(${EMPLOYEE_COLS})`,
+            employees!employee_last_state_employee_id_fkey!inner(${EMPLOYEE_COLS})`,
           { count: "exact" },
         )
         .eq("organization_id", orgId)
         .order("last_check_in_at", { ascending: false })
+        .order("employee_id", { ascending: false })
         .range(offset, offset + limit - 1);
 
       if (segment === "active") {
@@ -314,24 +350,20 @@ export const employeesRepository = {
         q = q.eq("is_checked_in", false).gte("last_check_out_at", recentCutoff);
       }
 
+      // Apply related employee filters in SQL before count and pagination.
+      if (active !== undefined) {
+        q = q.eq("employees.is_active", active === "true");
+      }
+      if (search) {
+        q = q.ilike("employees.name", `%${search}%`);
+      }
+
       const { data, error, count } = await q;
       if (error) {
-        // On error fall back to listEmployees
-        return {
-          data: [],
-          total: 0,
-          source: "employees" as const,
-        };
+        throw new Error(`Failed to fetch ${segment} employees: ${error.message}`);
       }
 
       const rows = ((data ?? []) as unknown as StateWithEmployee[])
-        .filter((row) => {
-          const emp = row.employees;
-          if (!emp) return false;
-          if (active !== undefined && emp.is_active !== (active === "true")) return false;
-          if (search && !emp.name.toLowerCase().includes(search.toLowerCase())) return false;
-          return true;
-        })
         .map((row) => {
           const emp = row.employees as Employee;
           const activityStatus = computeActivityStatus(row.is_checked_in, row.last_check_out_at);
@@ -455,77 +487,69 @@ export const employeesRepository = {
       .eq("id", employeeId)
       .single();
 
-    if (empErr?.code === "PGRST116" || !emp) return null;
+    if (empErr?.code === "PGRST116") return null;
     if (empErr) throw new Error(`Failed to fetch employee: ${empErr.message}`);
+    if (!emp) return null;
 
-    // Fetch last state
-    const { data: state } = await supabase
-      .from("employee_last_state")
-      .select("is_checked_in, last_check_in_at")
-      .eq("employee_id", employeeId)
-      .eq("organization_id", request.organizationId)
-      .single();
+    // PostgREST counts all matching rows, not just the requested ten.
+    const [stateResult, sessions, expenses, approved, metrics] = await Promise.all([
+      supabase.from("employee_last_state")
+        .select("is_checked_in, last_check_in_at")
+        .eq("employee_id", employeeId)
+        .eq("organization_id", request.organizationId)
+        .maybeSingle(),
+      orgTable(request, "attendance_sessions")
+        .select("id, checkin_at, checkout_at, total_distance_km, total_duration_seconds, distance_recalculation_status, created_at", { count: "exact" })
+        .eq("employee_id", employeeId)
+        .order("checkin_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(0, 9),
+      orgTable(request, "expenses")
+        .select("id, amount, description, status, submitted_at, reviewed_at", { count: "exact" })
+        .eq("employee_id", employeeId)
+        .order("submitted_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(0, 9),
+      orgTable(request, "expenses")
+        .select("id", { count: "exact", head: true })
+        .eq("employee_id", employeeId)
+        .eq("status", "APPROVED"),
+      fetchAllPages(
+        supabase.from("employee_daily_metrics")
+          .select("distance_km, duration_seconds")
+          .eq("employee_id", employeeId)
+          .eq("organization_id", request.organizationId)
+          .order("date", { ascending: true }),
+        "Failed to fetch employee metrics",
+      ),
+    ]);
+    if (stateResult.error) throw new Error(`Failed to fetch employee state: ${stateResult.error.message}`);
+    if (sessions.error) throw new Error(`Failed to fetch recent employee sessions: ${sessions.error.message}`);
+    if (expenses.error) throw new Error(`Failed to fetch recent employee expenses: ${expenses.error.message}`);
+    if (approved.error) throw new Error(`Failed to fetch approved employee expense stats: ${approved.error.message}`);
 
-    // Fetch session stats
-    const { data: sessionStats } = await supabase
-      .from("attendance_sessions")
-      .select("id", { count: "exact", head: true })
-      .eq("employee_id", employeeId)
-      .eq("organization_id", request.organizationId);
-
-    // Fetch distance/duration aggregates from daily metrics
-    const { data: metrics } = await supabase
-      .from("employee_daily_metrics")
-      .select("total_distance_km, total_duration_seconds")
-      .eq("employee_id", employeeId)
-      .eq("organization_id", request.organizationId);
-
-    const totalDistanceKm = (metrics ?? []).reduce((sum, m) => sum + (Number(m.total_distance_km) || 0), 0);
-    const totalDurationSeconds = (metrics ?? []).reduce((sum, m) => sum + (Number(m.total_duration_seconds) || 0), 0);
-
-    // Fetch expense stats
-    const { count: expSubmitted } = await supabase
-      .from("expenses")
-      .select("id", { count: "exact", head: true })
-      .eq("employee_id", employeeId)
-      .eq("organization_id", request.organizationId);
-
-    const { count: expApproved } = await supabase
-      .from("expenses")
-      .select("id", { count: "exact", head: true })
-      .eq("employee_id", employeeId)
-      .eq("organization_id", request.organizationId)
-      .eq("status", "APPROVED");
-
-    // Fetch 10 most recent sessions
-    const { data: recentSessions } = await orgTable(request, "attendance_sessions")
-      .select("id, checkin_at, checkout_at, total_distance_km, total_duration_seconds, distance_recalculation_status, created_at")
-      .eq("employee_id", employeeId)
-      .order("checkin_at", { ascending: false })
-      .range(0, 9);
-
-    // Fetch 10 most recent expenses
-    const { data: recentExpenses } = await orgTable(request, "expenses")
-      .select("id, amount, description, status, submitted_at, reviewed_at")
-      .eq("employee_id", employeeId)
-      .order("submitted_at", { ascending: false })
-      .range(0, 9);
+    let totalDistanceKm = 0;
+    let totalDurationSeconds = 0;
+    for (const metric of metrics) {
+      totalDistanceKm += Number(metric.distance_km) || 0;
+      totalDurationSeconds += Number(metric.duration_seconds) || 0;
+    }
 
     return {
       employee: {
         ...(emp as Employee),
-        is_checked_in: (state as Record<string, unknown>)?.is_checked_in === true,
-        last_check_in_at: ((state as Record<string, unknown>)?.last_check_in_at as string) ?? null,
+        is_checked_in: stateResult.data?.is_checked_in === true,
+        last_check_in_at: stateResult.data?.last_check_in_at ?? null,
       },
       summary: {
-        totalSessions: (sessionStats as unknown[])?.length ?? 0,
+        totalSessions: sessions.count ?? 0,
         totalDistanceKm: Math.round(totalDistanceKm * 100) / 100,
         totalDurationSeconds: Math.round(totalDurationSeconds),
-        expensesSubmitted: expSubmitted ?? 0,
-        expensesApproved: expApproved ?? 0,
+        expensesSubmitted: expenses.count ?? 0,
+        expensesApproved: approved.count ?? 0,
       },
-      recentSessions: (recentSessions ?? []) as Array<Record<string, unknown>>,
-      expenses: (recentExpenses ?? []) as Array<Record<string, unknown>>,
+      recentSessions: sessions.data ?? [],
+      expenses: expenses.data ?? [],
     };
   },
 

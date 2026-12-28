@@ -114,21 +114,38 @@ function makeFakeApp(): FastifyInstance {
 type BuilderResult = { data: unknown; error: null | { message: string } };
 
 function makeBuilder(result: BuilderResult) {
+  let rangeFrom = 0;
+  let rangeTo = Number.MAX_SAFE_INTEGER;
   const chain = {
     select: vi.fn().mockReturnThis(),
     eq: vi.fn().mockReturnThis(),
     gte: vi.fn().mockReturnThis(),
     lt: vi.fn().mockReturnThis(),
     not: vi.fn().mockReturnThis(),
+    order: vi.fn().mockReturnThis(),
+    range: vi.fn((from: number, to: number) => {
+      rangeFrom = from;
+      rangeTo = to;
+      return chain;
+    }),
     single: vi.fn().mockResolvedValue(result),
     maybeSingle: vi.fn().mockResolvedValue(result),
     upsert: vi.fn().mockResolvedValue({ error: null }),
   };
   // Allow the chain to return itself for arbitrary chaining
   Object.values(chain).forEach((fn) => {
-    if (fn !== chain.single && fn !== chain.maybeSingle && fn !== chain.upsert) {
+    if (fn !== chain.single && fn !== chain.maybeSingle && fn !== chain.upsert && fn !== chain.range) {
       (fn as ReturnType<typeof vi.fn>).mockReturnValue(chain);
     }
+  });
+  Object.assign(chain, {
+    then: (resolve: (value: BuilderResult) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve({
+        ...result,
+        data: Array.isArray(result.data)
+          ? result.data.slice(rangeFrom, rangeTo + 1)
+          : result.data,
+      }).then(resolve, reject),
   });
   return chain;
 }
@@ -230,6 +247,29 @@ describe("Analytics Worker — processAnalyticsJob", () => {
     const derived = { sessions: 2, distance_km: 25.5, duration_seconds: 10800 };
     expect(derived.sessions).toBe(2);
     expect(derived.distance_km).toBe(25.5);
+  });
+
+  it("aggregates more than 1,000 organization metric rows without truncation", async () => {
+    mockHappyPath({
+      orgRows: Array.from({ length: 1_001 }, () => ({
+        sessions: 1,
+        distance_km: 2,
+        duration_seconds: 60,
+      })),
+    });
+    await processAnalyticsJob(makeJob(), app);
+
+    const orgMetricsWrite = vi.mocked(supabase.from).mock.results
+      .map((result, index) => ({ table: vi.mocked(supabase.from).mock.calls[index]?.[0], builder: result.value }))
+      .find(({ table }) => table === "org_daily_metrics");
+    expect(orgMetricsWrite?.builder.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        total_sessions: 1_001,
+        total_distance_km: 2_002,
+        total_duration_seconds: 60_060,
+      }),
+      { onConflict: "organization_id,date" },
+    );
   });
 
   // ─── Retry triggers ───────────────────────────────────────────────────────────────────

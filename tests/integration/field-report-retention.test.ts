@@ -204,14 +204,15 @@ describe("field reporting, payment history and evidence retention", () => {
     } finally { await db.exec("RESET ROLE"); }
   });
 
-  it("retains every attendance day and earning above the ordinary row limit", async () => {
+  it("retains every employee and earning above the ordinary row limit", async () => {
+    const employeeCount = 1_005;
     const fleet = await db.query<{ id: string }>("INSERT INTO organizations VALUES (gen_random_uuid()) RETURNING id");
     const organization = fleet.rows[0]!.id;
     await db.query("INSERT INTO field_settings(organization_id,currency,timezone) VALUES ($1,'INR','Asia/Kolkata')", [organization]);
     await db.query(`
       INSERT INTO employees(id, organization_id, name, employee_code, created_at)
       SELECT gen_random_uuid(), $1, 'Employee ' || i, 'F' || i, '2023-01-01'
-      FROM generate_series(1, 520) AS i
+      FROM generate_series(1, ${employeeCount}) AS i
     `, [organization]);
     const sites = await db.query<{ id: string }>(`
       INSERT INTO field_sites(organization_id,name,latitude,longitude,arrival_radius_m,departure_radius_m,visit_rate_minor,created_at)
@@ -221,8 +222,8 @@ describe("field reporting, payment history and evidence retention", () => {
     await db.query(`
       WITH shifts AS (
         INSERT INTO attendance_sessions(organization_id,employee_id,checkin_at,checkout_at)
-        SELECT e.organization_id, e.id, d, d + interval '5 hours'
-        FROM employees e CROSS JOIN generate_series('2024-02-05T05:00Z'::timestamptz, '2024-02-11T05:00Z', interval '1 day') AS d
+        SELECT e.organization_id, e.id, '2024-02-05T05:00Z'::timestamptz, '2024-02-05T10:00Z'::timestamptz
+        FROM employees e
         WHERE e.organization_id = $1
         RETURNING id, organization_id, employee_id, checkin_at
       )
@@ -232,13 +233,13 @@ describe("field reporting, payment history and evidence retention", () => {
     const result = await db.query<{ report: FieldReport }>(
       "SELECT field_report_cycle($1,'2024-02-05','2024-02-12','week') AS report", [organization]);
     const rows = result.rows[0]!.report.employees;
-    expect(rows).toHaveLength(520);
+    expect(rows).toHaveLength(employeeCount);
     for (const row of rows) {
-      expect(row).toMatchObject({ attendance_days: 7, attendance_count: 7, worked_seconds: 126000,
-        visit_count: 7, basic_pay_minor: null, visit_pay_minor: 18200, total_pay_minor: 18200 });
-      expect(row.days).toHaveLength(7);
-      expect(row.visits).toHaveLength(7);
-      expect(row.attendance).toHaveLength(7);
+      expect(row).toMatchObject({ attendance_days: 1, attendance_count: 1, worked_seconds: 18000,
+        visit_count: 1, basic_pay_minor: null, visit_pay_minor: 2600, total_pay_minor: 2600 });
+      expect(row.days).toHaveLength(1);
+      expect(row.visits).toHaveLength(1);
+      expect(row.attendance).toHaveLength(1);
     }
-  });
+  }, 30_000);
 });

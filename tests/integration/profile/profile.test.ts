@@ -99,7 +99,15 @@ const EXPENSE_STATS = {
 
 // ─── Fixture for the richer admin profile (from employeesRepository) ──────────
 const ADMIN_PROFILE_RESPONSE = {
-  employee: EMPLOYEE_ROW,
+  employee: {
+    ...EMPLOYEE_ROW,
+    organization_id: TEST_ORG_ID,
+    employee_number: null,
+    user_id: null,
+    updated_at: EMPLOYEE_ROW.created_at,
+    is_checked_in: false,
+    last_check_in_at: null,
+  },
   summary: {
     totalSessions: 12,
     totalDistanceKm: 148.5,
@@ -108,7 +116,7 @@ const ADMIN_PROFILE_RESPONSE = {
     expensesApproved: 3,
   },
   recentSessions: [],
-  recentExpenses: [],
+  expenses: [],
 };
 
 // ─── Test suite ───────────────────────────────────────────────────────────────
@@ -239,7 +247,7 @@ describe("Profile Integration Tests", () => {
         role: "ADMIN",
         org_id: TEST_ORG_ID,
         employee_id: VALID_ADMIN_UUID, // admin also has an employee record
-      });
+      } as never);
 
       vi.mocked(profileRepository.getEmployeeById).mockResolvedValue(ADMIN_ROW);
       vi.mocked(profileRepository.getEmployeeStats).mockResolvedValue({
@@ -390,7 +398,12 @@ describe("Profile Integration Tests", () => {
           ...EMPLOYEE_ROW,
           id: VALID_ADMIN_UUID,
           name: "New Employee",
-          employee_code: null,
+          organization_id: TEST_ORG_ID,
+          employee_number: null,
+          user_id: null,
+          updated_at: EMPLOYEE_ROW.created_at,
+          is_checked_in: false,
+          last_check_in_at: null,
         },
         summary: {
           totalSessions: 0,
@@ -400,7 +413,7 @@ describe("Profile Integration Tests", () => {
           expensesApproved: 0,
         },
         recentSessions: [],
-        recentExpenses: [],
+        expenses: [],
       };
       vi.mocked(employeesRepository.getEmployeeProfile).mockResolvedValue(newEmployeeProfile);
 

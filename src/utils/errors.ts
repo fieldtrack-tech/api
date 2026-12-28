@@ -46,13 +46,6 @@ export class ForbiddenError extends AppError {
     }
 }
 
-export class ProfileNotFoundError extends NotFoundError {
-    constructor(message = "No employee profile linked") {
-        super(message, "PROFILE_NOT_FOUND");
-        this.name = "ProfileNotFoundError";
-    }
-}
-
 export class QueueOverloadedError extends AppError {
     constructor(queueName: string, queueDepth: number, maxQueueDepth: number) {
         super(

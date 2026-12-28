@@ -15,6 +15,18 @@ vi.mock("../../../src/workers/analytics.queue.js", () => ({
   enqueueAnalyticsJob: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock("../../../src/config/supabase.js", () => ({
+  supabaseServiceClient: {
+    from: vi.fn(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { id: "active-employee" }, error: null }),
+    })),
+    storage: { from: vi.fn().mockReturnThis() },
+  },
+  supabaseAnonClient: { from: vi.fn().mockReturnThis() },
+}));
+
 vi.mock("../../../src/modules/expenses/expenses.repository.js", () => ({
   expensesRepository: {
     createExpense: vi.fn(),
@@ -122,7 +134,7 @@ describe("Expenses Integration Tests", () => {
         role: "ADMIN",
         org_id: TEST_ORG_ID,
         employee_id: TEST_ADMIN_ID,
-      });
+      } as never);
 
       const res = await app.inject({
         method: "POST",

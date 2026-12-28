@@ -139,6 +139,13 @@ export const employeesController = {
       const existing = await employeesRepository.findById(request, id);
       if (!existing) throw new NotFoundError("Employee not found");
 
+      // Auth administration is global and uses the service role. Re-check the
+      // linked application's current tenant and role immediately before any
+      // Auth ban/unban operation; never trust the employee row alone.
+      if (existing.user_id) {
+        await employeesRepository.assertLinkableUser(request, existing.user_id);
+      }
+
       const employee = await employeesRepository.setActiveStatus(request, id, body.is_active);
 
       // On deactivation: close any active attendance session and ban the auth user
@@ -198,30 +205,6 @@ export const employeesController = {
       reply.status(200).send(ok(employee));
     } catch (error) {
       handleError(error, request, reply, "Unexpected error updating employee status");
-    }
-  },
-
-  /**
-   * GET /admin/employees/:id/profile
-   * Returns comprehensive employee profile: info, activity stats, recent sessions, expenses.
-   */
-  async getProfile(
-    request: FastifyRequest<{ Params: { id: string } }>,
-    reply: FastifyReply,
-  ): Promise<void> {
-    try {
-      const { id } = request.params;
-      const cacheKey = `org:${request.organizationId}:employee-profile:${id}`;
-      const profile = await getCached(cacheKey, 120, () =>
-        employeesRepository.getEmployeeProfile(request, id),
-      );
-      if (!profile) {
-        reply.status(404).send(fail("Employee not found", request.id));
-        return;
-      }
-      reply.status(200).send(ok(profile));
-    } catch (error) {
-      handleError(error, request, reply, "Unexpected error fetching employee profile");
     }
   },
 

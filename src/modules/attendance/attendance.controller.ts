@@ -7,6 +7,20 @@ import { paginated, ok, handleError } from "../../utils/response.js";
  * Attendance controller — extracts request data, calls service, returns response.
  */
 export const attendanceController = {
+    async getSessionById(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+        try {
+            const { sessionId } = request.params as { sessionId: string };
+            const session = await attendanceService.getSessionById(request, sessionId);
+            if (!session) {
+                reply.status(404).send({ success: false, error: "Attendance session not found", requestId: request.id });
+                return;
+            }
+            reply.status(200).send(ok(session));
+        } catch (error) {
+            handleError(error, request, reply, "Unexpected error fetching attendance session");
+        }
+    },
+
     async checkIn(request: FastifyRequest, reply: FastifyReply): Promise<void> {
         try {
             const session = await attendanceService.checkIn(request);

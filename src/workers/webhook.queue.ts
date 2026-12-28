@@ -282,8 +282,10 @@ export async function _archiveAndRemoveDlqJob(
 ): Promise<void> {
   const { data } = job;
   const failedAt = new Date(job.timestamp).toISOString();
+  const archiveKey = `${job.id ?? data.delivery_id}:${job.timestamp}`;
 
-  await supabase.from("webhook_dlq_archive").insert({
+  const { error } = await supabase.from("webhook_dlq_archive").upsert({
+    archive_key: archiveKey,
     delivery_id:    data.delivery_id,
     webhook_id:     data.webhook_id,
     event_id:       data.event_id,
@@ -291,24 +293,27 @@ export async function _archiveAndRemoveDlqJob(
     attempt_number: data.attempt_number,
     failed_at:      failedAt,
     reason,
-  });
+  }, { onConflict: "archive_key", ignoreDuplicates: true });
+  if (error) throw new Error(`Failed to archive webhook DLQ job: ${error.message}`);
 
   await insertAuditRecord({
     event: "WEBHOOK_DLQ_DELETED",
     resource_type: "webhook_delivery",
     resource_id: data.delivery_id,
+    idempotency_key: `webhook-dlq-archive:${archiveKey}`,
     payload: {
+      archive_key: archiveKey,
       webhook_id: data.webhook_id,
       event_id: data.event_id,
       attempt_number: data.attempt_number,
       failed_at: failedAt,
       reason,
     },
-  });
+  }, { throwOnError: true });
 
   // Remove from BullMQ after successful archive write.
-  // If the archive insert failed, Supabase-js throws so the job is NOT removed —
-  // the retention policy degrades gracefully to "keep but warn" rather than lose data.
+  // Supabase returns query errors rather than throwing; check above before
+  // acknowledging Redis. Retrying after removal failure keeps one archive row.
   const dlq = getWebhookDlq();
   const liveJob = job.id ? await dlq.getJob(job.id) : undefined;
   await liveJob?.remove();

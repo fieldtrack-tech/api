@@ -98,27 +98,6 @@ export const attendanceRepository = {
   },
 
   /**
-   * Check whether an active employee exists within the requesting organization.
-   * Used by the service layer to provide a clear error before hitting DB constraints.
-   */
-  async findEmployeeInOrg(
-    request: FastifyRequest,
-    employeeId: string,
-  ): Promise<boolean> {
-    const { data, error } = await orgTable(request, "employees")
-      .select("id")
-      .eq("id", employeeId)
-      .eq("is_active", true)
-      .limit(1)
-      .maybeSingle();
-
-    if (error && error.code !== "PGRST116") {
-      throw new Error(`Failed to validate employee: ${error.message}`);
-    }
-    return data !== null;
-  },
-
-  /**
    * Create a new check-in session.
    * Insert doesn't need tenantQuery() — we explicitly set organization_id.
    */
@@ -294,53 +273,6 @@ export const attendanceRepository = {
   },
 
   /**
-   * Upsert the employee_latest_sessions snapshot row for one employee.
-   * Called on check-in and check-out as belt-and-suspenders alongside the
-   * DB trigger (trg_update_employee_latest_session) that fires on
-   * attendance_sessions INSERT/UPDATE.
-   * Fire-and-forget safe — caller may choose not to await.
-   *
-   * Previously called supabase.rpc("upsert_employee_latest_session") which
-   * does not exist in the current DB schema. Now uses a direct upsert so the
-   * application path is consistent with the trigger logic.
-   */
-  async upsertLatestSession(
-    organizationId: string,
-    employeeId: string,
-    session: AttendanceSession,
-  ): Promise<void> {
-    const ageMs = session.checkout_at
-      ? Date.now() - new Date(session.checkout_at).getTime()
-      : null;
-    const status =
-      session.checkout_at === null
-        ? "ACTIVE"
-        : ageMs !== null && ageMs < RECENT_WINDOW_MS
-          ? "RECENT"
-          : "INACTIVE";
-
-    const { error } = await supabase
-      .from("employee_latest_sessions")
-      .upsert(
-        {
-          employee_id: employeeId,
-          organization_id: organizationId,
-          session_id: session.id,
-          latest_checkin: session.checkin_at,
-          latest_checkout: session.checkout_at ?? null,
-          total_distance_km: session.total_distance_km ?? null,
-          total_duration_seconds: session.total_duration_seconds ?? null,
-          status,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "employee_id" },
-      );
-    if (error) {
-      throw new Error(`Failed to upsert latest session snapshot: ${error.message}`);
-    }
-  },
-
-  /**
    * Update only the distance/duration columns on the snapshot row for a given
    * session_id.  Called after distance recalculation completes.
    * Fire-and-forget safe — caller may choose not to await.
@@ -407,30 +339,21 @@ export const attendanceRepository = {
     request: FastifyRequest,
     sessionId: string,
   ): Promise<(AttendanceSession & { gps_history_pruned: boolean }) | null> {
-    const { data, error } = await orgTable(request, "attendance_sessions")
+    let query = orgTable(request, "attendance_sessions")
       .select("id, employee_id, organization_id, checkin_at, checkout_at, distance_recalculation_status, total_distance_km, total_duration_seconds, created_at, updated_at, gps_history_pruned")
-      .eq("id", sessionId)
-      .single();
-
-    if (error && error.code === "PGRST116") {
-      return null;
+      .eq("id", sessionId);
+    if (request.user.role === "EMPLOYEE") {
+      if (!request.employeeId) return null;
+      query = query.eq("employee_id", request.employeeId) as typeof query;
     }
+    const { data, error } = await query.maybeSingle();
+
     if (error) {
       throw new Error(`Failed to fetch session: ${error.message}`);
     }
     return data as AttendanceSession & { gps_history_pruned: boolean };
   },
 
-  /**
-   * Phase 7.5 — Crash Recovery & Self-Healing.
-   *
-   * Selects the minimal columns required to identify orphaned sessions.
-   * Runs against the service role key — intentionally bypasses RLS to
-   * sweep all tenant partitions in a single bootstrap scan.
-   *
-   * Phase 15.5 — column names updated:
-   *   check_out_at → checkout_at
-   */
   /**
    * Resolve a user's employee record ID from their auth user ID.
    * employees.id (PK) ≠ users.id — this bridge is required before any query
@@ -459,36 +382,27 @@ export const attendanceRepository = {
   ): Promise<{ id: string }[]> {
     const PAGE_SIZE = 500;
     const MAX_SCAN = 5000;
-    let offset = 0;
-    let scanned = 0;
     const requiresRecalculation: { id: string }[] = [];
 
-    while (scanned < MAX_SCAN) {
+    while (requiresRecalculation.length < MAX_SCAN) {
+      const offset = requiresRecalculation.length;
       const { data, error } = await supabase
         .from("attendance_sessions")
-        .select("id, created_at, distance_recalculation_status")
+        .select("id")
         .not("checkout_at", "is", null)
         .in("distance_recalculation_status", ["pending", "failed"])
         .eq("gps_history_pruned", false)
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .range(offset, offset + PAGE_SIZE - 1);
 
       if (error) {
-        log.error({ error: error.message, offset }, "Recovery scan query failed");
-        break;
+        log.error({ error: error.message, offset }, "Recovery scan incomplete");
+        return requiresRecalculation;
       }
 
       const rows = data ?? [];
-      if (rows.length === 0) {
-        break;
-      }
-
-      for (const row of rows) {
-        requiresRecalculation.push({ id: row.id as string });
-      }
-
-      scanned += rows.length;
-      offset += rows.length;
+      requiresRecalculation.push(...rows);
       if (rows.length < PAGE_SIZE) {
         break;
       }
@@ -496,7 +410,7 @@ export const attendanceRepository = {
 
     log.info(
       {
-        scanned,
+        scanned: requiresRecalculation.length,
         needsRecalculation: requiresRecalculation.length,
       },
       "Recovery scan complete",

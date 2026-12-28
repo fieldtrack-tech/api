@@ -1,6 +1,7 @@
 import { supabaseServiceClient as supabase } from "../../config/supabase.js";
 import { orgTable } from "../../db/query.js";
 import { applyPagination } from "../../utils/pagination.js";
+import { fetchAllPages } from "../../utils/exhaustive-pagination.js";
 import type { FastifyRequest } from "fastify";
 import type { Expense, ExpenseStatus, CreateExpenseBody } from "./expenses.schema.js";
 import type { EmployeeExpenseSummary } from "../../types/shared.js";
@@ -141,7 +142,8 @@ export const expensesRepository = {
     // org-wide list; idx_expenses_org_emp_submitted covers the per-employee filter.
     let baseQuery = orgTable(request, "expenses")
       .select(EXPENSE_ENRICHED_COLS, { count: "estimated" })
-      .order("submitted_at", { ascending: false });
+      .order("submitted_at", { ascending: false })
+      .order("id", { ascending: false });
 
     if (employeeId) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -168,6 +170,20 @@ export const expensesRepository = {
       data: ((data ?? []) as Array<Record<string, unknown>>).map(flattenEmployee),
       total: count ?? 0,
     };
+  },
+
+  /** Exhaustive internal read for CSV export; never uses the public page cap. */
+  async findAllExpensesByOrg(
+    request: FastifyRequest,
+    employeeId?: string,
+  ): Promise<EnrichedExpense[]> {
+    let query = orgTable(request, "expenses")
+      .select(EXPENSE_ENRICHED_COLS)
+      .order("submitted_at", { ascending: false })
+      .order("id", { ascending: false });
+    if (employeeId) query = query.eq("employee_id", employeeId);
+    const rows = await fetchAllPages<Record<string, unknown>>(query, "Failed to export org expenses");
+    return rows.map(flattenEmployee);
   },
 
   async updateExpenseStatus(

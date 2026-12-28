@@ -66,17 +66,6 @@ export async function adminForceCheckoutRoutes(app: FastifyInstance): Promise<vo
 
         const closedSession = await attendanceRepository.closeSession(request, openSession.id);
 
-        // Keep snapshot table in sync — fire-and-forget
-        attendanceRepository
-          .upsertLatestSession(request.organizationId, employeeId, closedSession)
-          .catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            request.log.warn(
-              { sessionId: closedSession.id, error: msg },
-              "admin-force-checkout: failed to upsert latest session snapshot (non-fatal)",
-            );
-          });
-
         // Enqueue snapshot update
         enqueueCheckOut({
           employeeId,

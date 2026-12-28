@@ -17,7 +17,14 @@ export interface AuditEntry {
   organization_id?: string | null;
   resource_type?: string;
   resource_id?: string;
+  /** Optional unique key for idempotent audit events. */
+  idempotency_key?: string;
   payload?: Record<string, unknown>;
+}
+
+export interface AuditWriteOptions {
+  /** Propagate persistence failures when the caller must not acknowledge work. */
+  throwOnError?: boolean;
 }
 
 /**
@@ -26,18 +33,28 @@ export interface AuditEntry {
  * Swallows any DB error and logs it as a warning — audit log failures must
  * never interrupt the primary operation.
  */
-export async function insertAuditRecord(entry: AuditEntry): Promise<void> {
-  const { error } = await supabase.from("admin_audit_log").insert({
+export async function insertAuditRecord(
+  entry: AuditEntry,
+  options: AuditWriteOptions = {},
+): Promise<void> {
+  const payload = {
     event:           entry.event,
     actor_id:        entry.actor_id ?? null,
     organization_id: entry.organization_id ?? null,
     resource_type:   entry.resource_type ?? null,
     resource_id:     entry.resource_id ?? null,
+    idempotency_key: entry.idempotency_key ?? null,
     payload:         entry.payload ?? {},
-  });
+  };
+  const { error } = entry.idempotency_key
+    ? await supabase.from("admin_audit_log").upsert(payload, {
+        onConflict: "idempotency_key",
+        ignoreDuplicates: true,
+      })
+    : await supabase.from("admin_audit_log").insert(payload);
 
   if (error) {
-    // Non-fatal: log but do not throw.
     console.warn("[audit] Failed to persist audit record:", error.message, { event: entry.event });
+    if (options.throwOnError) throw new Error(`Failed to persist audit record: ${error.message}`);
   }
 }

@@ -1,7 +1,6 @@
 # Rollback System Quick Reference
 
-Reviewed against `scripts/deploy.sh` on 2026-11-24. Commands below change the VPS;
-none were executed during the local audit. Image rollback does not undo SQL.
+Commands below change the VPS. Image rollback does not undo SQL.
 
 ## Commands
 
@@ -17,7 +16,7 @@ cd "$HOME/api"
 ./scripts/deploy.sh --rollback
 ```
 
-### Rollback (non-interactive, for CI)
+### Explicit rollback without confirmation
 ```bash
 ./scripts/deploy.sh --rollback --auto
 ```
@@ -29,11 +28,16 @@ cd "$HOME/api"
 
 ## How It Works
 
-1. Every successful deployment prepends image SHA to `.deploy_history`
+1. A successful deployment prepends its SHA to `.deploy_history` unless already first
 2. History maintains last 5 deployments (newest first)
 3. Rollback reads line 2 from `.deploy_history` and redeploys that image
 4. The old API slot remains until the replacement passes health checks; proxy/infra behavior must be considered separately
-5. Health checks validate before switching traffic
+5. The deploy script checks direct and routed health before retiring the old slot
+
+Do not automatically run `--rollback` after a failed workflow. The script
+restores the saved route (maintenance on first deploy) and can reinstall
+line 1 once if the old slot is unhealthy. For `DEPLOY_FAILED_FATAL`, inspect
+nginx and both slots before cleanup.
 
 ## Deployment Flow
 
@@ -97,7 +101,7 @@ cd "$HOME/api"
 - ✅ Interactive confirmation before rollback
 - ✅ Health validation (40 HTTP attempts, 3–5 s jitter plus separate Docker checks)
 - ✅ Nginx config validation before reload
-- ✅ Automatic cleanup on failure
+- ✅ Candidate retained if restoration cannot be verified
 - ✅ Blue-green API slot replacement; not a workspace-wide zero-downtime guarantee
 - ✅ Immutable image SHAs
 

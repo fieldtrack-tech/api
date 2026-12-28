@@ -3,10 +3,8 @@ import type { Job } from "bullmq";
 import type { FastifyInstance } from "fastify";
 import { trace, SpanStatusCode } from "@opentelemetry/api";
 import { redisConnectionOptions } from "../config/redis.js";
-import { enqueueDistanceJob } from "./distance.queue.js";
-import { moveDistanceToDeadLetter } from "./distance.queue.js";
+import { enqueueDistanceJob, moveDistanceToDeadLetter } from "./distance.queue.js";
 import { sessionSummaryService } from "../modules/session_summary/session_summary.service.js";
-import { metrics } from "../utils/metrics.js";
 import { distanceJobsTotal } from "../plugins/prometheus.js";
 import { env } from "../config/env.js";
 import { supabaseServiceClient as supabase } from "../config/supabase.js";
@@ -17,7 +15,6 @@ interface DistanceJobData {
   sessionId: string;
 }
 
-// ─── Number of recovered sessions batched per event-loop tick ────────────────
 const RECOVERY_BATCH_SIZE = 50;
 
 // ─── Worker Start Guard ───────────────────────────────────────────────────────
@@ -31,8 +28,6 @@ export function startDistanceWorker(app: FastifyInstance): Worker | null {
     app.log.warn("startDistanceWorker called more than once — ignoring duplicate start");
     return null;
   }
-
-  workerStarted = true;
 
   const tracer = trace.getTracer("bullmq-worker");
 
@@ -62,8 +57,6 @@ export function startDistanceWorker(app: FastifyInstance): Worker | null {
 
           const executionTimeMs = Date.now() - startedAt;
 
-          metrics.recordRecalculationTime(executionTimeMs);
-          metrics.incrementRecalculations();
           distanceJobsTotal.inc({ status: "success" });
 
           span.setAttribute("execution_time_ms", executionTimeMs);
@@ -124,52 +117,23 @@ export function startDistanceWorker(app: FastifyInstance): Worker | null {
     app.log.error({ err }, "Distance worker: uncaught worker error");
   });
 
-  // Fired by BullMQ only after ALL retry attempts are exhausted.
-  // At this point the job will not be retried, so we permanently mark the
-  // session status as 'failed' so operators and crash recovery can identify it.
+  workerStarted = true;
+  worker.on("closed", () => { workerStarted = false; });
   worker.on("failed", (job: Job<DistanceJobData> | undefined, err: Error) => {
+    // BullMQ emits failed on each attempt, but sets finishedOn only for terminal jobs.
+    if (job?.finishedOn == null) return;
+    const { sessionId } = job.data;
     app.log.error(
-      { jobId: job?.id, sessionId: job?.data.sessionId, err },
-      "Distance worker: job permanently failed after all retries",
+      { jobId: job.id, sessionId, err },
+      "Distance worker: job permanently failed",
     );
 
-    const failedSessionId = job?.data.sessionId;
-    if (failedSessionId) {
-      if (job?.data) {
-        moveDistanceToDeadLetter(job.data, err.message)
-          .then(() => {
-            app.log.warn(
-              {
-                jobId: job.id,
-                sessionId: failedSessionId,
-                queue: "distance-failed",
-                reason: err.message,
-                timestamp: new Date().toISOString(),
-              },
-              "Distance worker: moved failed job to dead letter queue",
-            );
-          })
-          .catch((dlqErr: unknown) => {
-            app.log.error(
-              { jobId: job.id, sessionId: failedSessionId, dlqErr },
-              "Distance worker: failed to move job to dead letter queue",
-            );
-          });
-      }
-
-      void (async () => {
-        const { error } = await supabase
-          .from("attendance_sessions")
-          .update({ distance_recalculation_status: "failed" })
-          .eq("id", failedSessionId);
-        if (error) {
-          app.log.error(
-            { sessionId: failedSessionId, error },
-            "Distance worker: failed to update recalculation status to 'failed'",
-          );
-        }
-      })();
-    }
+    void moveDistanceToDeadLetter(job.data, err.message).catch((dlqErr: unknown) => {
+      app.log.error({ jobId: job.id, sessionId, dlqErr }, "Distance worker: failed to move job to dead letter queue");
+    });
+    void markRecalculationFailed(sessionId).catch((error: unknown) => {
+      app.log.error({ sessionId, error }, "Distance worker: failed to update recalculation status to 'failed'");
+    });
   });
 
   app.log.info(
@@ -178,6 +142,15 @@ export function startDistanceWorker(app: FastifyInstance): Worker | null {
   );
 
   return worker;
+}
+
+async function markRecalculationFailed(sessionId: string): Promise<void> {
+  const { error } = await supabase
+    .from("attendance_sessions")
+    .update({ distance_recalculation_status: "failed" })
+    .eq("id", sessionId)
+    .eq("distance_recalculation_status", "pending");
+  if (error) throw new Error(error.message);
 }
 
 // ─── Crash Recovery ───────────────────────────────────────────────────────────
@@ -208,43 +181,22 @@ export async function performStartupRecovery(
       "Phase 10: orphaned sessions found — scheduling batched re-enqueue",
     );
 
-    let batchStart = 0;
     let totalEnqueued = 0;
-
-    const enqueueBatch = (): void => {
-      const end = Math.min(batchStart + RECOVERY_BATCH_SIZE, orphans.length);
-      const batch = orphans.slice(batchStart, end);
-
-      for (const session of batch) {
-        enqueueDistanceJob(session.id)
-          .then(() => {
-            totalEnqueued++;
-          })
-          .catch((err: unknown) => {
-            const message = err instanceof Error ? err.message : String(err);
-
-            fastifyApp.log.warn(
-              { sessionId: session.id, error: message },
-              "Phase 10: failed to enqueue orphaned session during recovery",
-            );
-          });
-      }
-
-      batchStart = end;
-
-      if (batchStart < orphans.length) {
-        setImmediate(enqueueBatch);
-      } else {
-        fastifyApp.log.info(
-          { orphanCount: orphans.length, totalEnqueued },
-          "Phase 10: crash recovery re-enqueue complete",
-        );
-
-        metrics.incrementRecalculations();
-      }
-    };
-
-    setImmediate(enqueueBatch);
+    for (let offset = 0; offset < orphans.length; offset += RECOVERY_BATCH_SIZE) {
+      const batch = orphans.slice(offset, offset + RECOVERY_BATCH_SIZE);
+      await Promise.all(batch.map(async ({ id }) => {
+        try {
+          await enqueueDistanceJob(id);
+          totalEnqueued++;
+        } catch (err) {
+          fastifyApp.log.warn({ sessionId: id, err }, "Failed to enqueue orphaned session during recovery");
+        }
+      }));
+    }
+    fastifyApp.log.info(
+      { orphanCount: orphans.length, totalEnqueued },
+      "Phase 10: crash recovery re-enqueue complete",
+    );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
 

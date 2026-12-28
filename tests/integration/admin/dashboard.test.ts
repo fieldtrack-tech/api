@@ -56,7 +56,9 @@ import { supabaseServiceClient as supabase } from "../../../src/config/supabase.
 // ─── Supabase query builder factory ──────────────────────────────────────────
 
 /** Build a mock Supabase chainable query builder that resolves to `result`. */
-function makeChainBuilder(result: { data: unknown; error: null | { message: string }; count?: number | null }) {
+function makeChainBuilder(
+  result: { data: unknown; error: null | { message: string }; count?: number | null },
+): ReturnType<typeof supabase.from> {
   const chain: Record<string, unknown> = {};
   const methods = ["select", "eq", "gte", "in", "order", "range", "limit"];
   for (const m of methods) {
@@ -68,7 +70,7 @@ function makeChainBuilder(result: { data: unknown; error: null | { message: stri
   // Support .maybeSingle() terminal call (used by org_dashboard_snapshot)
   (chain as { maybeSingle: () => Promise<unknown> }).maybeSingle = () =>
     Promise.resolve(result);
-  return chain as ReturnType<typeof makeChainBuilder>;
+  return chain as never;
 }
 
 // ─── Default fixture data ─────────────────────────────────────────────────────

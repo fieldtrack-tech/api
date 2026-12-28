@@ -8,6 +8,26 @@ import {
 
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
+const activeEmployeeLookup = vi.hoisted(() => ({
+  result: {
+    data: { id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" } as { id: string } | null,
+    error: null as { message: string } | null,
+  },
+}));
+
+vi.mock("../../../src/config/supabase.js", () => ({
+  supabaseServiceClient: {
+    from: vi.fn(() => {
+      const query = {
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn(async () => activeEmployeeLookup.result),
+      };
+      return query;
+    }),
+  },
+}));
+
 vi.mock("../../../src/modules/expenses/expenses.repository.js", () => ({
   expensesRepository: {
     createExpense: vi.fn(),
@@ -22,6 +42,7 @@ vi.mock("../../../src/modules/expenses/expenses.repository.js", () => ({
 
 import { expensesService } from "../../../src/modules/expenses/expenses.service.js";
 import { expensesRepository } from "../../../src/modules/expenses/expenses.repository.js";
+import { supabaseServiceClient } from "../../../src/config/supabase.js";
 
 // ─── Shared fixtures ──────────────────────────────────────────────────────────
 
@@ -174,6 +195,13 @@ describe("expensesService.updateExpenseStatus()", () => {
 // ─── expensesService.createExpense ────────────────────────────────────────────
 
 describe("expensesService.createExpense()", () => {
+  beforeEach(() => {
+    activeEmployeeLookup.result = {
+      data: { id: EMPLOYEE_ID },
+      error: null,
+    };
+  });
+
   it("returns the newly created expense", async () => {
     vi.mocked(expensesRepository.createExpense).mockResolvedValue(
       { expense: pendingExpense as never, created: true },
@@ -208,5 +236,16 @@ describe("expensesService.createExpense()", () => {
     await expect(
       expensesService.createExpense(request, { amount: 50, description: "Test" }),
     ).rejects.toThrow(ForbiddenError);
+  });
+
+  it("rejects an employee that has been deactivated after the JWT was issued", async () => {
+    activeEmployeeLookup.result = { data: null, error: null };
+    const request = makeFakeRequest("EMPLOYEE", EMPLOYEE_ID);
+
+    await expect(
+      expensesService.createExpense(request, { amount: 50, description: "Team lunch" }),
+    ).rejects.toThrow(ForbiddenError);
+    expect(supabaseServiceClient.from).toHaveBeenCalledWith("employees");
+    expect(expensesRepository.createExpense).not.toHaveBeenCalled();
   });
 });

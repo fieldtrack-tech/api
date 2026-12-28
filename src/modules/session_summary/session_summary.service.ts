@@ -1,4 +1,5 @@
 import type { FastifyRequest, FastifyInstance } from "fastify";
+import type { AttendanceSession } from "../attendance/attendance.schema.js";
 import { sessionSummaryRepository } from "./session_summary.repository.js";
 import { locationsRepository } from "../locations/locations.repository.js";
 import { attendanceRepository } from "../attendance/attendance.repository.js";
@@ -17,7 +18,7 @@ import { invalidateOrgAnalytics } from "../../utils/cache.js";
 /**
  * Number of GPS point-pairs processed synchronously before yielding the event
  * loop via setImmediate. Keeps the Haversine inner loop from starving I/O on
- * dense sessions (e.g. 30k points = ~30 yields per chunk of 1000).
+ * dense sessions (about ten yields per 1,000 points).
  */
 const YIELD_EVERY_N_PAIRS = 100;
 
@@ -167,9 +168,60 @@ function validateSessionDuration(
 
 // ─── Service ───────────────────────────────────────────────────────────────────
 
-/**
- * Session Summary service — core logic for the streaming distance engine.
- */
+type CalculationSession = Pick<AttendanceSession, "id" | "employee_id" | "organization_id" | "checkin_at" | "checkout_at">;
+
+async function calculateSummary(
+  session: CalculationSession,
+  log: FastifyInstance["log"],
+  startTime: number,
+  source: "http" | "background_worker",
+): Promise<RecalculateResponse> {
+  const { id: sessionId, organization_id: organizationId } = session;
+  const ctx = { organizationId };
+  const durationSeconds = validateSessionDuration(session.checkin_at, session.checkout_at, sessionId);
+  const { totalDistanceMeters, totalPoints } = await streamAndCalculateDistance(ctx, sessionId);
+  const totalDistanceKm = Math.round(totalDistanceMeters / 10) / 100;
+  const result = {
+    session_id: sessionId,
+    total_distance_km: totalDistanceKm,
+    total_duration_seconds: durationSeconds,
+  };
+  await sessionSummaryRepository.upsertSummary(ctx, {
+    ...result,
+    avg_speed_kmh: durationSeconds > 0
+      ? Math.round((totalDistanceMeters / 1000 / (durationSeconds / 3600)) * 100) / 100
+      : 0,
+  });
+
+  // Retrying either write is safe: both replace absolute totals for the same session.
+  const { error, count } = await supabase
+    .from("attendance_sessions")
+    .update({
+      total_distance_km: totalDistanceKm,
+      total_duration_seconds: durationSeconds,
+      distance_recalculation_status: "done",
+    }, { count: "exact" })
+    .eq("id", sessionId)
+    .eq("organization_id", organizationId);
+  if (error) throw new Error(`Failed to persist attendance totals: ${error.message}`);
+  if (count === 0) throw new NotFoundError("Attendance session not found");
+
+  // Only the analytics worker recomputes daily metrics; never increment them on retries.
+  void attendanceRepository.updateLatestSessionDistance(sessionId, totalDistanceKm, durationSeconds)
+    .catch((err: unknown) => log.warn({ sessionId, err }, "Failed to update latest session distance snapshot"));
+  void invalidateOrgAnalytics(organizationId)
+    .catch((err: unknown) => log.warn({ sessionId, err }, "Failed to invalidate analytics cache after recalculation"));
+  const executionTimeMs = Math.round(performance.now() - startTime);
+  metrics.incrementRecalculations();
+  metrics.recordRecalculationTime(executionTimeMs);
+  log.info(
+    { sessionId, employeeId: session.employee_id, organizationId, totalDistanceMeters,
+      durationSeconds, totalPoints, executionTimeMs, source },
+    "Calculated and saved session summary",
+  );
+  return result;
+}
+
 export const sessionSummaryService = {
   /**
    * HTTP-path recalculation: invoked by the /recalculate endpoint.
@@ -196,98 +248,7 @@ export const sessionSummaryService = {
       throw new BadRequestError("This session's GPS history has expired. Its saved summary is still available.");
     }
 
-    // 2. Guard: reject sessions with abnormal durations before streaming starts
-    const durationSeconds = validateSessionDuration(
-      session.checkin_at,
-      session.checkout_at,
-      session.id,
-    );
-
-    // 3. Stream GPS points, accumulate distance, yield event loop periodically
-    const { totalDistanceMeters, totalPoints } =
-      await streamAndCalculateDistance(
-        { organizationId: request.organizationId },
-        sessionId,
-      );
-
-    const executionTimeMs = Math.round(performance.now() - startTime);
-    const totalDistanceKm = Math.round(totalDistanceMeters / 10) / 100; // convert m → km
-
-    // 4. Persist summary (upsert — idempotent on session_id)
-    await sessionSummaryRepository.upsertSummary(request, {
-      organization_id: session.organization_id,
-      session_id: session.id,
-      total_distance_km: totalDistanceKm,
-      total_duration_seconds: durationSeconds,
-      avg_speed_kmh:
-        durationSeconds > 0
-          ? Math.round((totalDistanceMeters / 1000 / (durationSeconds / 3600)) * 100) / 100
-          : 0,
-    });
-
-    // 4b. Sync pre-computed columns on attendance_sessions so the analytics layer
-    // can aggregate directly without joining session_summaries (CRIT-01 fix).
-    // organization_id scope added as defense-in-depth: the service client bypasses
-    // RLS, so the WHERE clause must enforce tenant ownership explicitly.
-    await supabase
-      .from("attendance_sessions")
-      .update({
-        total_distance_km: totalDistanceKm,
-        total_duration_seconds: durationSeconds,
-        distance_recalculation_status: "done",
-      })
-      .eq("id", sessionId)
-      .eq("organization_id", session.organization_id);
-
-    // Keep employee_latest_sessions snapshot in sync — fire-and-forget.
-    attendanceRepository
-      .updateLatestSessionDistance(sessionId, totalDistanceKm, durationSeconds)
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        request.log.warn({ sessionId, error: msg }, "Failed to update latest session distance snapshot (HTTP path)");
-      });
-
-    // 4c. Invalidate org analytics cache so dashboards immediately reflect the
-    // recalculated distance/duration values.
-    //
-    // NOTE: employee_daily_metrics and org_daily_metrics are intentionally NOT
-    // updated here.  The BullMQ analytics worker (analytics.worker.ts) is the
-    // sole authoritative writer for those tables.  It performs a full idempotent
-    // recompute from source data (all closed sessions for the day) using absolute
-    // SET values rather than incrementing, which makes it safe under retries.
-    //
-    // Updating metrics here via increment_employee_session_metrics was removed
-    // because it caused double-counting on distance worker retries: each retry
-    // incremented sessions by 1 even though only one session actually closed.
-    // The analytics worker corrects that eventually, but the temporary inflation
-    // polluted dashboards and leaderboards during the retry window.
-    invalidateOrgAnalytics(session.organization_id).catch((err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      request.log.warn({ sessionId, error: msg }, "Failed to invalidate analytics cache after recalculation");
-    });
-
-    // 5. Update observability counters
-    metrics.incrementRecalculations();
-    metrics.recordRecalculationTime(executionTimeMs);
-
-    request.log.info(
-      {
-        sessionId,
-        employeeId: session.employee_id,
-        organizationId: session.organization_id,
-        totalDistanceMeters,
-        durationSeconds,
-        totalPoints,
-        executionTimeMs,
-      },
-      "Calculated and saved session summary",
-    );
-
-    return {
-      session_id: session.id,
-      total_distance_km: totalDistanceKm,
-      total_duration_seconds: durationSeconds,
-    };
+    return calculateSummary(session, request.log, startTime, "http");
   },
 
   /**
@@ -315,7 +276,10 @@ export const sessionSummaryService = {
       .eq("id", sessionId)
       .single();
 
-    if (sessionErr || !sessionData) {
+    if (sessionErr && sessionErr.code !== "PGRST116") {
+      throw new Error(`Worker: failed to fetch attendance session: ${sessionErr.message}`);
+    }
+    if (!sessionData) {
       throw new NotFoundError(
         `Worker: attendance session not found — id=${sessionId}`,
       );
@@ -328,105 +292,6 @@ export const sessionSummaryService = {
       };
     }
 
-    // 2. Guard: reject sessions with abnormal durations before streaming starts
-    const durationSeconds = validateSessionDuration(
-      sessionData.checkin_at as string,
-      sessionData.checkout_at as string | null,
-      sessionData.id as string,
-    );
-
-    // 3. Stream GPS points using the tenant-scoped organizationId from the session
-    const { totalDistanceMeters, totalPoints } =
-      await streamAndCalculateDistance(
-        { organizationId: sessionData.organization_id as string },
-        sessionId,
-      );
-
-    const executionTimeMs = Math.round(performance.now() - startTime);
-    const totalDistanceKm = Math.round(totalDistanceMeters / 10) / 100; // convert m → km
-
-    // 4. Persist summary.
-    // upsertSummary's _request parameter is unused (prefixed _) — we satisfy the
-    // signature with a minimal scoped object. Cast is explicit and narrower than `any`.
-    const workerCtx = {
-      organizationId: sessionData.organization_id as string,
-    } as unknown as FastifyRequest;
-
-    await sessionSummaryRepository.upsertSummary(workerCtx, {
-      organization_id: sessionData.organization_id as string,
-      session_id: sessionData.id as string,
-      total_distance_km: totalDistanceKm,
-      total_duration_seconds: durationSeconds,
-      avg_speed_kmh:
-        durationSeconds > 0
-          ? Math.round((totalDistanceMeters / 1000 / (durationSeconds / 3600)) * 100) / 100
-          : 0,
-    });
-
-    // 4b. Sync pre-computed columns on attendance_sessions so the analytics layer
-    // can aggregate directly without joining session_summaries (CRIT-01 fix).
-    // organization_id scope added as defense-in-depth (service client bypasses RLS).
-    await supabase
-      .from("attendance_sessions")
-      .update({
-        total_distance_km: totalDistanceKm,
-        total_duration_seconds: durationSeconds,
-        distance_recalculation_status: "done",
-      })
-      .eq("id", sessionId)
-      .eq("organization_id", sessionData.organization_id as string);
-
-    // Keep employee_latest_sessions snapshot in sync — fire-and-forget.
-    attendanceRepository
-      .updateLatestSessionDistance(sessionId, totalDistanceKm, durationSeconds)
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        fastifyApp.log.warn({ sessionId, error: msg }, "Worker: failed to update latest session distance snapshot");
-      });
-
-    // 4c. Invalidate org analytics cache so dashboards pick up fresh distance
-    // values immediately after the distance worker writes them.
-    //
-    // NOTE: employee_daily_metrics / org_daily_metrics are NOT updated here.
-    // The dedicated analytics worker (analytics.worker.ts) is the sole writer
-    // for those tables.  It runs with a 10 s delay after checkout and performs
-    // a full idempotent recompute using absolute SET values — safe under retries.
-    //
-    // The increment calls that previously lived here were removed because they
-    // caused silent overcounting whenever BullMQ retried a failed distance job:
-    // each attempt would fire increment_employee_session_metrics again, pushing
-    // sessions count above the true value until the analytics worker corrected it.
-    const sessionOrgId = sessionData.organization_id as string;
-    invalidateOrgAnalytics(sessionOrgId).catch((err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      fastifyApp.log.warn(
-        { sessionId, error: msg },
-        "Worker: failed to invalidate analytics cache after distance calculation",
-      );
-    });
-
-    // 5. Update observability counters
-    metrics.incrementRecalculations();
-    metrics.recordRecalculationTime(executionTimeMs);
-
-    fastifyApp.log.info(
-      {
-        sessionId,
-        employeeId: sessionData.employee_id,
-        organizationId: sessionData.organization_id,
-        totalDistanceMeters,
-        durationSeconds,
-        totalPoints,
-        executionTimeMs,
-        source: "background_worker",
-      },
-      "Asynchronously calculated and saved session summary",
-    );
-
-    return {
-      session_id: sessionData.id as string,
-      total_distance_km: totalDistanceKm,
-      total_duration_seconds: durationSeconds,
-    };
+    return calculateSummary(sessionData, fastifyApp.log, startTime, "background_worker");
   },
 };

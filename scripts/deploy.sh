@@ -5,7 +5,7 @@
 # Usage:
 #   deploy.sh <sha>                  # deploy a specific image SHA
 #   deploy.sh --rollback             # interactive rollback to previous SHA
-#   deploy.sh --rollback --auto      # non-interactive rollback (CI)
+#   deploy.sh --rollback --auto      # explicit non-interactive rollback
 #
 # State machine:
 #   INIT -> PRE_FLIGHT -> PULL_IMAGE -> RESOLVE_SLOT -> IDEMPOTENCY
@@ -28,9 +28,9 @@
 #   - Success DEPENDS ONLY ON: container start + /health=200 + nginx routing
 #   - NEVER depends on: Redis, Supabase, BullMQ, monitoring stack
 #   - No /ready usage anywhere in this script
-#   - All nginx reloads flow through switch_nginx() — exactly once per deploy
+#   - Keep the old slot until all post-switch checks pass
 #
-# Deploy state (slot, lock, last-good):
+# Deploy state (slot and last-good; the routing lock lives under nginx/live):
 #   - FIELDTRACK_STATE_DIR or /var/lib/fieldtrack when writable (sudo chown if needed)
 #   - Otherwise $DEPLOY_ROOT/.fieldtrack; existing /var/lib/fieldtrack/* is migrated once
 #
@@ -70,32 +70,9 @@ done
 # ---------------------------------------------------------------------------
 START_TS=$(date +%s)
 DEPLOY_ID=$(date +%Y%m%d_%H%M%S)_$$
-PREFLIGHT_STRICT="${PREFLIGHT_STRICT:-false}"
-
-# ---------------------------------------------------------------------------
-# PHASE-AWARE DEPLOY RESULT TRACKING
-# Written to /tmp/ft_deploy_result on every exit path so CI can make
-# phase-aware rollback decisions.
-#
-# Values:
-#   FAILED_PRE_SWITCH  -- deploy failed before nginx traffic was switched
-#                         (no rollback needed — production was never touched)
-#   SWITCHED           -- nginx upstream was reloaded to new container
-#                         (CI rollback IS appropriate if health checks fail)
-#   RESTORED           -- switch happened but nginx was restored to old config
-#                         (deploy.sh handled recovery — CI must NOT re-rollback)
-#   FAILED             -- catastrophic failure, both deploy and internal
-#                         rollback failed (manual intervention required)
-#   NO_OP              -- target SHA was already running and healthy;
-#                         no changes were made (idempotent re-run)
-# ---------------------------------------------------------------------------
+BOOTSTRAP=false
+# Recovery belongs to this locked invocation, never to a subsequent SSH job.
 _FT_DEPLOY_RESULT="FAILED_PRE_SWITCH"
-
-# Capture whether this process was launched AS a rollback subprocess by
-# _trigger_internal_rollback().  Subprocess inherits API_ROLLBACK_IN_PROGRESS=1
-# from the parent; capturing it here prevents the subprocess from
-# overwriting the parent's result file when the parent calls _ft_exit.
-_FT_IS_ROLLBACK_SUBPROCESS="${API_ROLLBACK_IN_PROGRESS:-0}"
 
 # ---------------------------------------------------------------------------
 # STRUCTURED LOGGING
@@ -146,10 +123,10 @@ _ft_trap_err() {
 _ft_exit() {
     local code="$1"; shift
     local duration=$(( $(date +%s) - START_TS ))
-    # Write machine-readable result for CI phase-aware rollback.
-    # Skip in subprocess rollbacks (parent writes the authoritative value).
-    if [ "${_FT_IS_ROLLBACK_SUBPROCESS:-0}" != "1" ]; then
-        printf '%s\n' "$_FT_DEPLOY_RESULT" > /tmp/ft_deploy_result 2>/dev/null || true
+    if [ "$code" = 2 ]; then _FT_DEPLOY_RESULT="FAILED"; fi
+    if [ "$MODE" = "recovery" ] && [ "$1" != "DEPLOY_FAILED_ROLLBACK" ]; then
+        _ft_state "DEPLOY_FAILED_FATAL" "recovery_failure=$* duration_sec=$duration deploy_result=FAILED"
+        exit 2
     fi
     _ft_state "$@" "duration_sec=$duration deploy_result=$_FT_DEPLOY_RESULT"
     exit "$code"
@@ -213,8 +190,7 @@ _ft_github_summary() {
 
 _ft_final_state() {
     local active_container="$1" image_sha="$2" nginx_upstream
-    nginx_upstream=$(grep -oE 'http://(api-blue|api-green):3000' "$NGINX_CONF" 2>/dev/null \
-        | grep -oE 'api-blue|api-green' | head -1 || echo 'unknown')
+    nginx_upstream=$(_ft_nginx_upstream)
     _ft_log "msg='final_state' deploy_id=$DEPLOY_ID active=$active_container sha=${image_sha:0:12} nginx_upstream=$nginx_upstream"
 }
 
@@ -254,27 +230,22 @@ _ft_wait_docker_health() {
 # ---------------------------------------------------------------------------
 # IN-NETWORK CURL HELPERS (via curlimages/curl on api_network)
 # ---------------------------------------------------------------------------
-_ft_net_curl() {
-    local _c="$1"; shift
-    docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" "$@" >/dev/null 2>&1
-}
-
-_ft_net_curl_out() {
-    local _c="$1"; shift
-    local _out
-    _out=$(docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" "$@" 2>/dev/null) || _out=""
-    printf '%s' "$_out"
+_ft_health_ok() {
+    local response
+    response=$(docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" \
+        -s --max-time 5 -w '\n%{http_code}' "$@" 2>/dev/null) || return 1
+    [[ "$response" == *'"status":"ok"'*$'\n200' ]]
 }
 
 _ft_nginx_route_health_ok() {
-    docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" \
-        -sfk --max-time 5 \
-        -H "Host: $API_HOSTNAME" \
-        "https://nginx/health" 2>/dev/null | grep -q '"status":"ok"'
+    _ft_health_ok -k -H "Host: $API_HOSTNAME" "https://nginx/health"
 }
 
-_ft_check_external_ready() {
-    _ft_nginx_route_health_ok
+_ft_maintenance_ok() {
+    local response
+    response=$(docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" \
+        -sk --max-time 5 -w '\n%{http_code}' -H "Host: $API_HOSTNAME" "https://nginx/health" 2>/dev/null) || return 1
+    [[ "$response" == *'"status":"maintenance"'*$'\n503' ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -351,6 +322,7 @@ _ft_make_state_dir_writable() {
 
 _ft_migrate_state_from_var_lib_if_needed() {
     local legacy="/var/lib/fieldtrack"
+    [ -n "${FIELDTRACK_STATE_DIR:-}" ] && return 0
     [ "$SLOT_DIR" = "$legacy" ] && return 0
     [ -f "$ACTIVE_SLOT_FILE" ] && return 0
     [ ! -r "$legacy/active-slot" ] && return 0
@@ -374,10 +346,11 @@ _ft_init_fieldtrack_state() {
     fi
     ACTIVE_SLOT_FILE="$SLOT_DIR/active-slot"
     SLOT_BACKUP_FILE="$SLOT_DIR/active-slot.backup"
-    LOCK_FILE="$SLOT_DIR/deploy.lock"
+    # Shared with infra/scripts/nginx-sync.sh, independent of deployment-state
+    # directory fallbacks. Both controllers must resolve this to the same file.
+    LOCK_FILE="${FIELDTRACK_ROUTING_LOCK_FILE:-${INFRA_ROOT:-/opt/infra}/nginx/live/.fieldtrack-routing.lock}"
     SNAP_DIR="$SLOT_DIR"
     LAST_GOOD_FILE="$SNAP_DIR/last-good"
-    _ft_migrate_state_from_var_lib_if_needed
 }
 
 _ft_ensure_slot_dir() {
@@ -431,6 +404,7 @@ _ft_write_slot() {
 # ---------------------------------------------------------------------------
 _ft_acquire_lock() {
     _ft_ensure_slot_dir || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=slot_dir_not_writable"
+    mkdir -p "$(dirname "$LOCK_FILE")" || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=routing_lock_dir_not_writable"
     _ft_log "msg='acquiring deployment lock' pid=$$ file=$LOCK_FILE"
     exec 200>"$LOCK_FILE"
     if ! flock -n 200; then
@@ -438,10 +412,14 @@ _ft_acquire_lock() {
         exit 1
     fi
     _ft_log "msg='deployment lock acquired' pid=$$ file=$LOCK_FILE"
-    trap '_ft_release_lock' EXIT
+    trap '_ft_on_exit "$?"' EXIT
+    _ft_migrate_state_from_var_lib_if_needed
 }
 
-_ft_release_lock() {
+_ft_on_exit() {
+    if [ "$1" -ne 0 ] && [ "$SWITCH_PENDING" = true ]; then
+        _recover_switch "unexpected_switch_failure"
+    fi
     { set +x; } 2>/dev/null
     printf '[DEPLOY] ts=%s state=%s msg="releasing deployment lock" pid=%s\n' \
         "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$_FT_STATE" "$$" >&2
@@ -465,7 +443,6 @@ preflight() {
 
     _ft_load_env
 
-    DEPLOY_HISTORY="$DEPLOY_ROOT/.deploy_history"
     _ft_log "msg='environment loaded' api_hostname=$API_HOSTNAME"
 
     # GLOBAL PORT-LEAK GUARD — api containers MUST NOT bind host ports
@@ -527,9 +504,9 @@ _ft_restore_nginx_conf() {
         return 1
     fi
     local rtmp
-    rtmp="$(mktemp "${NGINX_LIVE_DIR}/.api-nginx-restore.XXXXXX.conf")"
-    cp "$src" "$rtmp"
-    chmod 644 "$rtmp"
+    rtmp="$(mktemp "${NGINX_LIVE_DIR}/.api-nginx-restore.XXXXXX")" || return 1
+    cp "$src" "$rtmp" || return 1
+    chmod 644 "$rtmp" || return 1
     mv -f "$rtmp" "$NGINX_CONF"
 }
 
@@ -554,6 +531,9 @@ ensure_nginx() {
     if [ ! -d "$NGINX_BACKUP_DIR" ]; then
         _ft_error "msg='infra not initialized' infra_root=$INFRA_ROOT required=$NGINX_BACKUP_DIR"
         _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=infra_not_initialized"
+    fi
+    if [ ! -f "$NGINX_CONF" ] || [ ! -r "$NGINX_CONF" ]; then
+        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=missing_live_nginx_config"
     fi
     if [ ! -f "$NGINX_TEMPLATE" ]; then
         _ft_error "msg='infra template missing' path=$NGINX_TEMPLATE"
@@ -599,12 +579,8 @@ pull_image() {
 # ---------------------------------------------------------------------------
 # resolve_slot — determine ACTIVE/INACTIVE slots with full recovery
 #
-# Reads slot from (in precedence order):
-#   1. /var/lib/fieldtrack/active-slot  (primary, persistent)
-#   2. /var/lib/fieldtrack/active-slot.backup (secondary, same dir — belt-and-suspenders)
-#   3. nginx config upstream          (tiebreaker when both containers run)
-#   4. running containers             (recovery when slot files missing)
-#   5. default "green" / inactive "blue" (first deploy)
+# Never retire the configured upstream because of stale slot metadata.
+# In maintenance mode, use the state files and running container names.
 #
 # Sets globals: ACTIVE, ACTIVE_NAME, INACTIVE, INACTIVE_NAME
 # ---------------------------------------------------------------------------
@@ -612,10 +588,11 @@ resolve_slot() {
     _ft_state "RESOLVE_SLOT" "msg='determining active slot'"
     _ft_ensure_slot_dir || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=slot_dir_not_writable"
 
-    local recovered_slot=""
+    local recovered_slot upstream
+    upstream=$(_ft_nginx_upstream)
+    recovered_slot="${upstream#api-}"
 
-    # 1. Primary slot file
-    if [ -f "$ACTIVE_SLOT_FILE" ]; then
+    if [ -z "$recovered_slot" ] && [ -f "$ACTIVE_SLOT_FILE" ]; then
         local val
         val=$(tr -d '[:space:]' < "$ACTIVE_SLOT_FILE")
         if [[ "$val" == *DEPLOY* ]] || [[ "$val" == *\[* ]]; then
@@ -639,14 +616,14 @@ resolve_slot() {
     # 3. Last-known-good snapshot
     if [ -z "$recovered_slot" ] && [ -f "$LAST_GOOD_FILE" ]; then
         local lgval
-        lgval=$(awk -F= '/^slot=/{print $2}' "$LAST_GOOD_FILE" 2>/dev/null | tr -d '[:space:]')
+        lgval=$(awk -F'[ =]' '/^slot=/{print $2; exit}' "$LAST_GOOD_FILE" 2>/dev/null)
         if _ft_validate_slot "$lgval" 2>/dev/null; then
             _ft_log "msg='recovered slot from last-good snapshot' slot=$lgval"
             recovered_slot="$lgval"
         fi
     fi
 
-    # 4+5. Container state + nginx tiebreaker
+    # Container state when neither routing nor metadata identifies a slot.
     if [ -z "$recovered_slot" ]; then
         local blue_running=false green_running=false
         docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${BLUE_NAME}$"  && blue_running=true  || true
@@ -657,12 +634,7 @@ resolve_slot() {
         elif [ "$green_running" = "true" ] && [ "$blue_running" = "false" ]; then
             recovered_slot="green"; _ft_log "msg='recovery: only green running'"
         elif [ "$blue_running" = "true" ] && [ "$green_running" = "true" ]; then
-            local upstream
-            upstream=$(grep -oE 'http://(api-blue|api-green):3000' "$NGINX_CONF" 2>/dev/null \
-                | grep -oE 'api-blue|api-green' | head -1 || echo "")
-            recovered_slot="${upstream#api-}"
-            [ -z "$recovered_slot" ] && recovered_slot="blue"
-            _ft_log "msg='recovery: both running, nginx tiebreaker' nginx_upstream=${upstream:-none} slot=$recovered_slot"
+            _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=ambiguous_active_slot"
         else
             recovered_slot="green"
             _ft_log "msg='recovery: no containers running — first deploy, starting with blue' slot=green"
@@ -670,12 +642,6 @@ resolve_slot() {
     fi
 
     _ft_validate_slot "$recovered_slot" || exit 1
-
-    # Persist recovered value (atomic)
-    local tmp
-    tmp=$(mktemp "${SLOT_DIR}/active-slot.XXXXXX")
-    printf '%s\n' "$recovered_slot" > "$tmp"
-    mv "$tmp" "$ACTIVE_SLOT_FILE"
 
     ACTIVE="$recovered_slot"
     if [ "$ACTIVE" = "blue" ]; then
@@ -686,18 +652,18 @@ resolve_slot() {
 
     _ft_log "msg='slot resolved' active=$ACTIVE active_name=$ACTIVE_NAME inactive=$INACTIVE inactive_name=$INACTIVE_NAME"
 
-    # SLOT REPAIR — heal slot/container drift
+    if [ -n "$upstream" ]; then
+        return 0
+    fi
     if [ "$ACTIVE" = "green" ] && ! docker inspect api-green >/dev/null 2>&1; then
         if docker inspect api-blue >/dev/null 2>&1; then
             _ft_log "msg='slot repair: green missing but blue running → switching to blue'"
             ACTIVE="blue"; ACTIVE_NAME=$BLUE_NAME; INACTIVE="green"; INACTIVE_NAME=$GREEN_NAME
-            _ft_write_slot "blue"
         fi
     elif [ "$ACTIVE" = "blue" ] && ! docker inspect api-blue >/dev/null 2>&1; then
         if docker inspect api-green >/dev/null 2>&1; then
             _ft_log "msg='slot repair: blue missing but green running → switching to green'"
             ACTIVE="green"; ACTIVE_NAME=$GREEN_NAME; INACTIVE="blue"; INACTIVE_NAME=$BLUE_NAME
-            _ft_write_slot "green"
         fi
     fi
     _ft_validate_slot "$ACTIVE" || exit 1
@@ -710,11 +676,12 @@ idempotency_check() {
     _ft_state "IDEMPOTENCY" "msg='checking if target SHA already deployed' sha=$IMAGE_SHA"
     local running_image
     running_image=$(docker inspect --format '{{.Config.Image}}' "$ACTIVE_NAME" 2>/dev/null || echo "")
-    if [ "$running_image" = "$IMAGE" ]; then
-        local health
-        health=$(_ft_net_curl_out "$ACTIVE_NAME" \
-            -s --max-time 3 "http://$ACTIVE_NAME:$APP_PORT/health")
-        if echo "$health" | grep -q '"status":"ok"' 2>/dev/null; then
+    if [ "$running_image" = "$IMAGE" ] && [ "$(_ft_nginx_upstream)" = "$ACTIVE_NAME" ]; then
+        if _ft_health_ok "http://$ACTIVE_NAME:$APP_PORT/health" && _ft_nginx_route_health_ok; then
+            if [ ! -f "$ACTIVE_SLOT_FILE" ] || [ "$(<"$ACTIVE_SLOT_FILE")" != "$ACTIVE" ] \
+                || [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$IMAGE_SHA" ]; then
+                _record_release "$ACTIVE" "$ACTIVE_NAME"
+            fi
             _ft_log "msg='target SHA already running and healthy — nothing to do' container=$ACTIVE_NAME"
             _ft_final_state "$ACTIVE_NAME" "$IMAGE_SHA"
             _ft_github_summary "✅ IDEMPOTENT (no change)" "$ACTIVE_NAME" "$IMAGE_SHA" "SHA already deployed"
@@ -783,36 +750,10 @@ health_check_internal() {
     _ft_phase_start "HEALTH_CHECK_INTERNAL"
     sleep 5
 
-    # Connectivity pre-check (5 short probes before main loop)
-    local conn_ok=false conn_attempts=0
-    while [ "$conn_attempts" -lt 5 ]; do
-        conn_attempts=$(( conn_attempts + 1 ))
-        if _ft_net_curl "$INACTIVE_NAME" \
-               -sf --max-time 3 "http://$INACTIVE_NAME:$APP_PORT/health"; then
-            conn_ok=true; break
-        fi
-        sleep 2
-    done
-
-    if [ "$conn_ok" = "false" ]; then
-        _ft_log "level=ERROR msg='container not reachable after connectivity pre-check' container=$INACTIVE_NAME"
-        docker logs "$INACTIVE_NAME" --tail 100 >&2 || true
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=container_not_reachable"
-    fi
-    _ft_log "msg='connectivity pre-check passed' container=$INACTIVE_NAME"
-
-    # Main readiness loop — waits for HTTP 200 on /health
     local attempt=0
-    until true; do
+    while true; do
         attempt=$(( attempt + 1 ))
-        local status
-        status=$(_ft_net_curl_out "$INACTIVE_NAME" \
-            --max-time 4 -s -o /dev/null -w "%{http_code}" \
-            "http://$INACTIVE_NAME:$APP_PORT/health" || echo "000")
-
-        if [ "$status" = "200" ]; then
+        if _ft_health_ok "http://$INACTIVE_NAME:$APP_PORT/health"; then
             _ft_log "msg='health check passed' endpoint=/health attempts=$attempt"
             break
         fi
@@ -826,14 +767,14 @@ health_check_internal() {
         fi
 
         if [ "$attempt" -ge "$MAX_HEALTH_ATTEMPTS" ]; then
-            _ft_log "level=ERROR msg='health check timed out' attempts=$attempt status=$status"
+            _ft_log "level=ERROR msg='health check timed out' attempts=$attempt"
             docker logs "$INACTIVE_NAME" --tail 100 >&2 || true
             docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
             docker rm "$INACTIVE_NAME" || true
             _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=health_timeout attempts=$attempt"
         fi
 
-        [ $(( attempt % 10 )) -eq 0 ] && _ft_log "msg='still waiting' attempt=$attempt/$MAX_HEALTH_ATTEMPTS status=$status"
+        [ $(( attempt % 10 )) -eq 0 ] && _ft_log "msg='still waiting' attempt=$attempt/$MAX_HEALTH_ATTEMPTS"
         sleep $(( HEALTH_INTERVAL + RANDOM % 3 ))
     done
 
@@ -846,36 +787,27 @@ health_check_internal() {
         docker rm "$INACTIVE_NAME" || true
         _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=docker_health_failed"
     fi
+}
 
-    sleep 3  # brief stabilization after healthcheck gate
-
-    # Pre-switch final connectivity check (fresh curl invocation, same net path as nginx)
-    if ! docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" \
-           -sf --max-time 5 "http://$INACTIVE_NAME:$APP_PORT/health" >/dev/null 2>&1; then
-        _ft_error "msg='pre-switch connectivity check failed' container=$INACTIVE_NAME"
-        docker logs "$INACTIVE_NAME" --tail 50 >&2 || true
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=pre_switch_connectivity_failed"
-    fi
-    _ft_log "msg='pre-switch connectivity check passed' container=$INACTIVE_NAME"
+_ft_nginx_upstream() {
+    sed -nE 's@^[^#]*http://(api-(blue|green)):3000.*$@\1@p' "$NGINX_CONF" | head -n 1
 }
 
 # ---------------------------------------------------------------------------
-# switch_nginx — render config, test, reload ONCE; write slot file after reload
+# switch_nginx — render config, test and reload; publish the slot after verification
 # ---------------------------------------------------------------------------
 switch_nginx() {
     _ft_state "SWITCH_NGINX" "msg='switching nginx upstream' container=$INACTIVE_NAME"
+    _ft_phase_start "SWITCH_NGINX"
     sleep 2  # brief stabilization window before touching nginx
 
     _ft_ensure_infra_nginx_dirs || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=infra_nginx_dirs_not_writable"
-    local backup tmp
-    backup="$NGINX_BACKUP_DIR/api.conf.bak.$(date +%s)"
-    tmp="$(mktemp "${NGINX_LIVE_DIR}/.api-nginx.XXXXXX.conf")"
+    local tmp
+    NGINX_BACKUP="$NGINX_BACKUP_DIR/api.conf.bak.$(date +%s%N)"
+    tmp="$(mktemp "${NGINX_LIVE_DIR}/.api-nginx.XXXXXX")"
 
     # Pre-reload gate — one final health probe before writing nginx config
-    if ! _ft_net_curl "$INACTIVE_NAME" \
-           -sf --max-time 4 "http://$INACTIVE_NAME:$APP_PORT/health"; then
+    if ! _ft_health_ok "http://$INACTIVE_NAME:$APP_PORT/health"; then
         _ft_log "level=ERROR msg='pre-reload gate failed' container=$INACTIVE_NAME"
         docker logs "$INACTIVE_NAME" --tail 50 >&2 || true
         docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
@@ -890,11 +822,13 @@ switch_nginx() {
         "$NGINX_TEMPLATE" > "$tmp"
     chmod 644 "$tmp"
 
-    if [ -f "$NGINX_CONF" ]; then
-        cp "$NGINX_CONF" "$backup" 2>/dev/null || sudo cp "$NGINX_CONF" "$backup"
+    if ! cp "$NGINX_CONF" "$NGINX_BACKUP"; then
+        rm -f "$tmp"
+        _discard_candidate
+        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_backup_failed"
     fi
     mv -f "$tmp" "$NGINX_CONF"
-    ls -1t "$NGINX_BACKUP_DIR"/api.conf.bak.* 2>/dev/null | tail -n +6 | xargs rm -f 2>/dev/null || true
+    SWITCH_PENDING=true
 
     # nginx network guard before every reload
     local net
@@ -902,207 +836,125 @@ switch_nginx() {
         --format='{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' 2>/dev/null || echo "")
     if ! echo "$net" | grep -q "$NETWORK"; then
         _ft_log "level=ERROR msg='nginx not on api_network at reload time' networks=${net}"
-        _ft_restore_nginx_conf "$backup"
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_network_mismatch"
+        _recover_switch "nginx_network_mismatch"
     fi
 
     local test_out
     test_out=$(docker exec nginx nginx -t 2>&1) || {
         printf '%s\n' "$test_out" >&2
         _ft_log "level=ERROR msg='nginx config test failed — restoring backup'"
-        _ft_restore_nginx_conf "$backup"
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_config_test_failed"
+        _recover_switch "nginx_config_test_failed"
     }
 
-    # === SINGLE nginx reload per deploy ===
+    # A lost response to reload does not prove nginx ignored the signal.
+    _FT_DEPLOY_RESULT="RELOAD_REQUESTED"
     docker exec nginx nginx -s reload >/dev/null 2>&1 \
-        || { _ft_restore_nginx_conf "$backup"; _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_reload_failed"; }
+        || _recover_switch "nginx_reload_failed"
+    _FT_DEPLOY_RESULT="SWITCHED"
     _ft_log "msg='nginx reloaded (once)' upstream=$INACTIVE_NAME:$APP_PORT"
 
-    # FIX 1: Add nginx settling window to prevent stale config reads
     # nginx reload is asynchronous — worker processes need time to pick up new config
     sleep 3
     _ft_log "msg='nginx settling window complete'"
 
     # Upstream sanity: live config must match INACTIVE_NAME
     local actual_upstream
-    actual_upstream=$(grep -oE 'http://(api-blue|api-green):3000' "$NGINX_CONF" 2>/dev/null \
-        | grep -oE 'api-blue|api-green' | head -1 || echo "")
+    actual_upstream=$(_ft_nginx_upstream)
     if [ "$actual_upstream" != "$INACTIVE_NAME" ]; then
         _ft_log "level=ERROR msg='nginx upstream sanity failed' expected=$INACTIVE_NAME actual=${actual_upstream:-unreadable}"
-        _ft_restore_nginx_conf "$backup"
-        docker exec nginx nginx -t >/dev/null 2>&1 && docker exec nginx nginx -s reload >/dev/null 2>&1 || true
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_upstream_mismatch"
+        _recover_switch "nginx_upstream_mismatch"
     fi
     _ft_log "msg='nginx upstream sanity passed' container=$INACTIVE_NAME"
 
-    # Write slot AFTER nginx reload — slot always reflects what nginx serves
-    _ft_write_slot "$INACTIVE"
-    # Mark SWITCHED: from this point forward the new container is live.
-    # CI rollback is appropriate if post-deploy health checks fail.
-    _FT_DEPLOY_RESULT="SWITCHED"
     _ft_log "msg='TRAFFIC_SWITCH' active=$INACTIVE_NAME sha=$IMAGE_SHA deploy_id=$DEPLOY_ID deploy_result=SWITCHED"
     _ft_phase_end "SWITCH_NGINX"
-
-    # Store backup path in global for rollback use in verify_routing / stability
-    NGINX_BACKUP="$backup"
 }
 
 # ---------------------------------------------------------------------------
-# verify_routing — validate nginx→backend end-to-end via api_network
-# Rolls back (with rollback logic inline) on failure.
+# Verify both paths before committing any slot or history changes.
 # ---------------------------------------------------------------------------
 verify_routing() {
     _ft_state "HEALTH_CHECK_PUBLIC" "msg='validating nginx routing + backend health'"
     sleep $(( RANDOM % 3 + 5 ))  # nginx warm-up
 
-    # Post-switch routing verification (5 retries)
-    local ps_ok=false
-    for _ps in 1 2 3 4 5; do
-        if _ft_nginx_route_health_ok; then
-            ps_ok=true; break
-        fi
-        sleep $(( RANDOM % 2 + 2 ))
-    done
-    if [ "$ps_ok" != "true" ]; then
-        _ft_error "msg='post-switch routing verification failed'"
-        _ft_snapshot
-        _restore_nginx_and_slot "$ACTIVE"
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=post_switch_routing_failed"
-    fi
-    _ft_log "msg='post-switch routing verification passed'"
-
-    # Post-switch upstream verification (direct container probe)
-    if ! docker run --rm --network "$NETWORK" "$_FT_CURL_IMG" \
-           -sf --max-time 5 "http://$INACTIVE_NAME:$APP_PORT/health" >/dev/null 2>&1; then
-        _ft_error "msg='post-switch upstream verification failed' container=$INACTIVE_NAME"
-        _ft_snapshot
-        _restore_nginx_and_slot "$ACTIVE"
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
-        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=post_switch_upstream_failed"
-    fi
-    _ft_log "msg='post-switch upstream verified' container=$INACTIVE_NAME"
-
-    # FIX 2 & 3: Use real traffic as source of truth
-    # Public health check via nginx (REAL TRAFFIC VALIDATION)
-    local pub_passed=false
-    if _ft_nginx_route_health_ok; then
-        pub_passed=true
-        _ft_log "msg='public health check passed (REAL TRAFFIC WORKING)' container=$INACTIVE_NAME"
-    else
-        _ft_log "msg='public health check failed (REAL TRAFFIC NOT WORKING)' container=$INACTIVE_NAME"
-    fi
-
-    # FIX 4: Container alignment check (METADATA ONLY - demoted to warning)
-    # This check is now INFORMATIONAL ONLY when real traffic works
-    local nginx_container
-    nginx_container=$(grep -oE 'http://(api-blue|api-green):3000' "$NGINX_CONF" 2>/dev/null \
-        | grep -oE 'api-blue|api-green' | head -1 || echo "")
-    if [ -n "$nginx_container" ] && [ "$nginx_container" != "$INACTIVE_NAME" ]; then
-        if [ "$pub_passed" = "true" ]; then
-            # Real traffic works — config mismatch is just a warning (likely stale read)
-            _ft_log "level=WARN msg='nginx config shows stale upstream (real traffic working)' expected=$INACTIVE_NAME actual=$nginx_container"
-        else
-            # Real traffic failed AND config mismatch — this is a real problem
-            _ft_log "level=ERROR msg='nginx container mismatch (real traffic also failed)' expected=$INACTIVE_NAME actual=$nginx_container"
-            pub_passed=false
-        fi
-    fi
-
-    # ROLLBACK ONLY IF REAL TRAFFIC FAILED
-    if [ "$pub_passed" != "true" ]; then
-        _ft_state "ROLLBACK" "reason='public health check failed'"
-        _ft_snapshot
-        _restore_nginx_and_slot "$ACTIVE"
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
-
-        # If ACTIVE_NAME still healthy, no need for image rollback
-        if docker ps --format '{{.Names}}' | grep -q "^${ACTIVE_NAME}$"; then
-            local ah
-            ah=$(_ft_net_curl_out "$ACTIVE_NAME" \
-                -s --max-time 3 "http://$ACTIVE_NAME:$APP_PORT/health")
-            if echo "$ah" | grep -q '"status":"ok"' 2>/dev/null; then
-                _ft_log "msg='active container still healthy — no image rollback needed' container=$ACTIVE_NAME"
-                _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=public_health_check_failed active_healthy=true"
-            fi
-        fi
-
-        _ft_log "msg='system degraded — triggering image rollback'"
-        _trigger_internal_rollback "public_health_check_failed"
-    fi
-
-    # Stability check (post-switch settle verification)
+    _wait_for_route || _recover_switch "post_switch_routing_failed"
+    _ft_health_ok "http://$INACTIVE_NAME:$APP_PORT/health" || _recover_switch "post_switch_upstream_failed"
     _ft_state "STABILITY_CHECK" "msg='post-switch stability check'"
     _ft_phase_start "STABILITY_CHECK"
     sleep 5
+    _ft_nginx_route_health_ok || _recover_switch "stability_check_failed"
+    _ft_health_ok "http://$INACTIVE_NAME:$APP_PORT/health" || _recover_switch "upstream_regressed"
+    _ft_phase_end "STABILITY_CHECK"
+    SWITCH_PENDING=false
+}
 
-    if _ft_check_external_ready; then
-        _ft_log "msg='stability check passed' url=https://$API_HOSTNAME/health"
-        _ft_phase_end "STABILITY_CHECK"
-    else
-        _ft_log "level=ERROR msg='stability check failed — service regressed after initial pass'"
-        _ft_snapshot
-        _restore_nginx_and_slot "$ACTIVE"
-        docker stop --time 10 "$INACTIVE_NAME" 2>/dev/null || true
-        docker rm "$INACTIVE_NAME" || true
+_wait_for_route() {
+    local attempt probe="${1:-_ft_nginx_route_health_ok}"
+    for attempt in 1 2 3 4 5; do
+        "$probe" && return 0
+        if [ "$attempt" -lt 5 ]; then sleep $(( RANDOM % 2 + 2 )); fi
+    done
+    return 1
+}
 
-        if docker ps --format '{{.Names}}' | grep -q "^${ACTIVE_NAME}$"; then
-            local ah
-            ah=$(_ft_net_curl_out "$ACTIVE_NAME" \
-                -s --max-time 3 "http://$ACTIVE_NAME:$APP_PORT/health")
-            if echo "$ah" | grep -q '"status":"ok"' 2>/dev/null; then
-                _ft_log "msg='active container healthy after stability failure' container=$ACTIVE_NAME"
-                _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=stability_check_failed active_healthy=true"
-            fi
-        fi
-        _trigger_internal_rollback "stability_check_failed"
+_discard_candidate() {
+    if ! docker rm -f "$INACTIVE_NAME" >/dev/null; then
+        _ft_error "msg='failed to remove inactive candidate' container=$INACTIVE_NAME"
+        _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=candidate_cleanup_failed"
     fi
 }
 
-# Restore nginx to backup config and write the previous slot.
-# Called from verify_routing on route/stability failure.
-_restore_nginx_and_slot() {
-    local prev_slot="$1"
-    # Nginx was switched to new container, now being restored to old one.
-    # Mark RESTORED so CI knows the traffic switch was undone by this script
-    # and must NOT trigger an additional external rollback.
-    _FT_DEPLOY_RESULT="RESTORED"
-    _ft_log "msg='restoring previous nginx config' slot=$prev_slot"
-    _ft_restore_nginx_conf "$NGINX_BACKUP"
-    if docker exec nginx nginx -t >/dev/null 2>&1 && docker exec nginx nginx -s reload >/dev/null 2>&1; then
-        _ft_log "msg='nginx restored'"
-    else
-        _ft_log "level=ERROR msg='nginx restore failed — check manually'"
+_recover_switch() {
+    local reason="$1" last_good
+    SWITCH_PENDING=false
+    _ft_state "ROLLBACK" "reason=$reason"
+    _ft_snapshot
+    if ! _ft_restore_nginx_conf "$NGINX_BACKUP"; then
+        _FT_DEPLOY_RESULT="FAILED"
+        _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=nginx_backup_restore_failed"
     fi
-    _ft_write_slot "$prev_slot"
-}
-
-# Release lock and exec deploy.sh --rollback --auto as a subprocess.
-# This is the internal failure path — separate from the user-facing rollback().
-_trigger_internal_rollback() {
-    local reason="$1"
-    if [ "${API_ROLLBACK_IN_PROGRESS:-0}" != "1" ]; then
-        _ft_error "msg='ROLLBACK triggered' reason=$reason"
-        # RESTORED: nginx was switched then this script restored it.
-        # Set before launching subprocess so the subprocess (with
-        # API_ROLLBACK_IN_PROGRESS=1) will not overwrite the result file.
+    if [ "$_FT_DEPLOY_RESULT" = "FAILED_PRE_SWITCH" ]; then
+        _discard_candidate
+        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=$reason"
+    fi
+    # Do not remove a potentially live container if nginx cannot be restored.
+    if ! docker exec nginx nginx -t || ! docker exec nginx nginx -s reload; then
+        _FT_DEPLOY_RESULT="FAILED"
+        _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=nginx_restore_reload_failed"
+    fi
+    sleep 3
+    if [ "$BOOTSTRAP" = true ] || grep -Fq '"status":"maintenance"' "$NGINX_BACKUP"; then
+        _wait_for_route _ft_maintenance_ok || _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=maintenance_not_restored"
         _FT_DEPLOY_RESULT="RESTORED"
-        export API_ROLLBACK_IN_PROGRESS=1
-        _ft_release_lock
-        if ! "$SCRIPT_DIR/deploy.sh" --rollback --auto; then
-            _FT_DEPLOY_RESULT="FAILED"
-            _ft_snapshot
-            _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=${reason}_and_rollback_failed"
-        fi
-        _ft_exit 1 "DEPLOY_FAILED_ROLLBACK" "reason=$reason msg='rollback succeeded'"
-    else
-        _ft_log "msg='nested rollback guard reached — stopping'"
-        _ft_exit 1 "DEPLOY_FAILED_FATAL" "reason=nested_rollback_guard"
+        _discard_candidate
+        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=$reason maintenance_restored=true"
     fi
+    if _ft_health_ok "http://$ACTIVE_NAME:$APP_PORT/health"; then
+        _wait_for_route || _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=restored_route_unhealthy"
+        _FT_DEPLOY_RESULT="RESTORED"
+        _discard_candidate
+        _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=$reason active_healthy=true"
+    fi
+
+    # The failed image has not entered history. Reinstall line 1 once, using
+    # the same routing lock and the same inactive slot, not rollback's line 2.
+    if [ "$MODE" != "deploy" ] || [ ! -s "$DEPLOY_HISTORY" ]; then
+        _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=no_recovery_target"
+    fi
+    last_good=$(head -n 1 "$DEPLOY_HISTORY")
+    if [[ ! "$last_good" =~ ^[0-9a-f]{7,64}$ || "$last_good" = "$IMAGE_SHA" ]]; then
+        _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=invalid_recovery_target"
+    fi
+    MODE="recovery"
+    IMAGE_SHA="$last_good"
+    IMAGE="ghcr.io/fieldtrack-tech/api:$IMAGE_SHA"
+    _FT_DEPLOY_RESULT="FAILED_PRE_SWITCH"
+    _ft_log "msg='reinstalling last successful image' sha=$IMAGE_SHA"
+    pull_image
+    _discard_candidate
+    deploy_candidate
+    _FT_DEPLOY_RESULT="RESTORED"
+    _ft_exit 1 "DEPLOY_FAILED_ROLLBACK" "reason=$reason recovered_sha=$last_good"
 }
 
 # ---------------------------------------------------------------------------
@@ -1125,98 +977,39 @@ cleanup_old() {
 }
 
 # ---------------------------------------------------------------------------
-# success — truth check, last-known-good snapshot, deploy history
+# A retry of a verified SHA can repair interrupted metadata writes.
 # ---------------------------------------------------------------------------
-success() {
-    _ft_state "SUCCESS" "msg='deployment complete' container=$INACTIVE_NAME sha=$IMAGE_SHA slot=$INACTIVE"
-
-    # Truth check
-    local truth_ok=true
-
-    # 1. Slot file
-    if [ -f "$ACTIVE_SLOT_FILE" ]; then
-        local sv
-        sv=$(tr -d '[:space:]' < "$ACTIVE_SLOT_FILE")
-        if [ "$sv" != "$INACTIVE" ]; then
-            _ft_log "level=ERROR msg='truth check: slot mismatch' expected=$INACTIVE actual=$sv"
-            truth_ok=false
-        else
-            _ft_log "msg='truth check: slot correct' slot=$sv"
-        fi
-    else
-        _ft_log "level=ERROR msg='truth check: slot file missing'"
-        truth_ok=false
-    fi
-
-    # 2. nginx upstream (INFORMATIONAL CHECK - not a hard failure)
-    local nginx_up
-    nginx_up=$(grep -oE 'http://(api-blue|api-green):3000' "$NGINX_CONF" 2>/dev/null \
-        | grep -oE 'api-blue|api-green' | head -1 || echo "")
-    if [ -n "$nginx_up" ] && [ "$nginx_up" != "$INACTIVE_NAME" ]; then
-        # Demoted to warning — real traffic validation is the source of truth
-        _ft_log "level=WARN msg='truth check: nginx config shows stale upstream (checking real traffic)' expected=$INACTIVE_NAME actual=$nginx_up"
-    else
-        _ft_log "msg='truth check: nginx upstream correct' container=${nginx_up:-unknown}"
-    fi
-
-    # 3. Internal + external endpoint health
-    sleep 2
-    local int_ok=false ext_ok=false
-
-    local int_resp
-    int_resp=$(_ft_net_curl_out "$INACTIVE_NAME" \
-        -s --max-time 5 "http://$INACTIVE_NAME:$APP_PORT/health")
-    echo "$int_resp" | grep -q '"status":"ok"' 2>/dev/null && int_ok=true
-    _ft_log "msg='truth check: internal endpoint' ok=$int_ok url=http://$INACTIVE_NAME:$APP_PORT/health"
-
-    local ext_latency_ms=0
-    for _sa in 1 2 3; do
-        local t0 t1
-        t0=$(date +%s%3N)
-        if _ft_nginx_route_health_ok; then
-            t1=$(date +%s%3N)
-            ext_latency_ms=$(( t1 - t0 ))
-            ext_ok=true; break
-        fi
-        [ "$_sa" -lt 3 ] && sleep $(( RANDOM % 3 + 5 ))
-    done
-
-    _ft_log "msg='truth check: external endpoint' ok=$ext_ok latency_ms=$ext_latency_ms url=https://$API_HOSTNAME/health"
-    if [ "$ext_latency_ms" -gt 500 ]; then
-        _ft_log "level=WARN msg='SLO warning: high latency' latency_ms=$ext_latency_ms threshold_ms=500"
-    fi
-
-    if [ "$int_ok" = "true" ] && [ "$ext_ok" = "false" ]; then
-        _ft_log "level=ERROR msg='truth check FAILED: internal ok but external unreachable (nginx/proxy/DNS/TLS issue)'"
-        truth_ok=false
-    fi
-    if [ "$int_ok" = "false" ] || [ "$ext_ok" = "false" ]; then
-        [ "$truth_ok" = "true" ] && _ft_log "level=ERROR msg='truth check FAILED: endpoint(s) not healthy' int=$int_ok ext=$ext_ok"
-        truth_ok=false
-    fi
-
-    if [ "$truth_ok" != "true" ]; then
-        _ft_state "FAILURE" "reason='post_deployment_truth_check_failed'"
-        _ft_snapshot
-        exit 2
-    fi
+_record_release() {
+    local slot="$1" container="$2"
+    _ft_state "RECORD_RELEASE" "slot=$slot sha=$IMAGE_SHA"
+    _ft_write_slot "$slot"
 
     # Last-known-good snapshot (atomic)
-    _ft_log "msg='recording last-known-good' slot=$INACTIVE container=$INACTIVE_NAME"
     local snap_tmp
     snap_tmp=$(mktemp "${SNAP_DIR}/last-good.XXXXXX")
-    printf 'slot=%s container=%s ts=%s\n' "$INACTIVE" "$INACTIVE_NAME" "$(date -Iseconds)" > "$snap_tmp"
+    printf 'slot=%s container=%s ts=%s\n' "$slot" "$container" "$(date -Iseconds)" > "$snap_tmp"
     mv "$snap_tmp" "$LAST_GOOD_FILE"
 
     # Deploy history (rolling, atomic)
-    local hist_tmp="${DEPLOY_HISTORY}.tmp.$$"
-    if [ -f "$DEPLOY_HISTORY" ]; then
-        (echo "$IMAGE_SHA"; head -n $(( MAX_HISTORY - 1 )) "$DEPLOY_HISTORY") > "$hist_tmp"
-    else
+    if [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$IMAGE_SHA" ]; then
+        local hist_tmp
+        hist_tmp=$(mktemp "${DEPLOY_HISTORY}.XXXXXX")
         echo "$IMAGE_SHA" > "$hist_tmp"
+        if [ -f "$DEPLOY_HISTORY" ]; then
+            head -n $(( MAX_HISTORY - 1 )) "$DEPLOY_HISTORY" >> "$hist_tmp"
+        fi
+        mv "$hist_tmp" "$DEPLOY_HISTORY"
     fi
-    mv "$hist_tmp" "$DEPLOY_HISTORY"
-    _ft_log "msg='deploy history updated' sha=$IMAGE_SHA"
+}
+
+success() {
+    _record_release "$INACTIVE" "$INACTIVE_NAME"
+    cleanup_old
+    find "$NGINX_BACKUP_DIR" -maxdepth 1 -regextype posix-extended -type f \
+        -regex '.*/api\.conf\.bak\.[0-9]{10}([0-9]{9})?' -printf '%f\n' \
+        | sort -r | tail -n +6 | while IFS= read -r backup; do
+            rm -- "$NGINX_BACKUP_DIR/$backup" || exit 1
+        done || _ft_log "level=WARN msg='nginx backup pruning failed'"
 
     # Zombie purge
     _ft_log "msg='running zombie purge'"
@@ -1225,15 +1018,23 @@ success() {
         | xargs -r docker rm -f 2>/dev/null || true
 
     _ft_final_state "$INACTIVE_NAME" "$IMAGE_SHA"
-    _ft_github_summary "✅ SUCCESS" "$INACTIVE_NAME" "$IMAGE_SHA"
+    if [ "$MODE" != "recovery" ]; then
+        _ft_github_summary "✅ SUCCESS" "$INACTIVE_NAME" "$IMAGE_SHA"
+    fi
+}
+
+deploy_candidate() {
+    start_inactive
+    health_check_internal
+    switch_nginx
+    verify_routing
+    success
 }
 
 # ---------------------------------------------------------------------------
 # main — full blue-green deploy flow
 # ---------------------------------------------------------------------------
 main() {
-    _ft_acquire_lock
-
     # Validate SHA in deploy mode (not needed for rollback — resolved before calling main)
     if [ -z "$IMAGE_SHA" ] || [ "$IMAGE_SHA" = "latest" ]; then
         printf '[DEPLOY] ts=%s state=INIT level=ERROR msg="image SHA required"\n' \
@@ -1250,62 +1051,21 @@ main() {
     pull_image
 
     # BOOTSTRAP: first deploy when no api containers exist
-    if ! docker ps -a --format '{{.Names}}' | grep -Eq '^api-(blue|green)$'; then
+    local containers
+    containers=$(docker ps -a --format '{{.Names}}')
+    if ! grep -Eq '^api-(blue|green)$' <<< "$containers"; then
         _ft_state "BOOTSTRAP" "msg='no api containers — first deploy'"
-        # Initialize globals required by downstream functions
+        BOOTSTRAP=true
         ACTIVE="green"; ACTIVE_NAME=$GREEN_NAME; INACTIVE="blue"; INACTIVE_NAME=$BLUE_NAME
-        DEPLOY_HISTORY="${DEPLOY_HISTORY:-$DEPLOY_ROOT/.deploy_history}"
-        NGINX_BACKUP="$NGINX_BACKUP_DIR/api.conf.bak.$(date +%s)"
-
-        docker rm -f api-blue 2>/dev/null || true
-        start_inactive
-        health_check_internal
-        # Write nginx config directly for first deploy, but keep the current
-        # maintenance config as a rollback target for the routed verification.
-        _ft_ensure_infra_nginx_dirs || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=infra_nginx_dirs_not_writable"
-        if [ -f "$NGINX_CONF" ]; then
-            cp "$NGINX_CONF" "$NGINX_BACKUP" 2>/dev/null || sudo cp "$NGINX_CONF" "$NGINX_BACKUP"
-        fi
-        local boot_tmp; boot_tmp="$(mktemp "${NGINX_LIVE_DIR}/.api-nginx-boot.XXXXXX.conf")"
-        sed -e "s|__ACTIVE_CONTAINER__|$INACTIVE_NAME|g" \
-            -e "s|__API_HOSTNAME__|${API_HOSTNAME}|g" \
-            "$NGINX_TEMPLATE" > "$boot_tmp"
-        chmod 644 "$boot_tmp"
-        mv -f "$boot_tmp" "$NGINX_CONF"
-        local net_check
-        net_check=$(docker inspect nginx \
-            --format='{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' 2>/dev/null || echo "")
-        if ! echo "$net_check" | grep -q "$NETWORK"; then
-            _ft_log "level=ERROR msg='bootstrap: nginx not on api_network' networks=${net_check}"
-            _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_network_mismatch_bootstrap"
-        fi
-        local nt_out
-        nt_out=$(docker exec nginx nginx -t 2>&1) || {
-            printf '%s\n' "$nt_out" >&2
-            _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_config_test_failed_bootstrap"
-        }
-        docker exec nginx nginx -s reload >/dev/null 2>&1 \
-            || _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=nginx_reload_failed_bootstrap"
-        _ft_log "msg='bootstrap: nginx reloaded'"
-        _ft_write_slot "blue"
-        # Nginx reloaded and traffic is now routing to api-blue.
-        _FT_DEPLOY_RESULT="SWITCHED"
-        verify_routing
-        cleanup_old
-        success
-        _ft_exit 0 "BOOTSTRAP_SUCCESS" "slot=blue image=$IMAGE"
+    else
+        resolve_slot
+        idempotency_check
     fi
 
-    # Normal deploy path
-    resolve_slot
-    idempotency_check
-    start_inactive
-    health_check_internal
-    switch_nginx
-    verify_routing
-    cleanup_old
-    success
-
+    deploy_candidate
+    if [ "$BOOTSTRAP" = true ]; then
+        _ft_exit 0 "BOOTSTRAP_SUCCESS" "slot=blue image=$IMAGE"
+    fi
     _ft_exit 0 "DEPLOY_SUCCESS" "sha=$IMAGE_SHA container=$INACTIVE_NAME slot=$INACTIVE"
 }
 
@@ -1352,26 +1112,18 @@ rollback() {
             exit 0
         fi
     else
-        printf 'Auto rollback mode (CI).\n'
+        printf 'Non-interactive rollback mode.\n'
     fi
 
     printf '\nStarting rollback to: %s\n\n' "$previous_sha"
-    export API_ROLLBACK_IN_PROGRESS=1
     IMAGE_SHA="$previous_sha"
-    main
-
-    printf '\n=========================================\n'
-    printf 'Rollback completed: %s\n' "$previous_sha"
-    printf '=========================================\n'
 }
 
 # ===========================================================================
 # CONSTANTS (loaded after function definitions but before execution)
 # ===========================================================================
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_ROOT="${DEPLOY_ROOT:-$HOME/api}"
 [ -d "$DEPLOY_ROOT" ] || { printf '[ERROR] DEPLOY_ROOT not found: %s\n' "$DEPLOY_ROOT" >&2; exit 1; }
-REPO_DIR="$DEPLOY_ROOT"
 INFRA_ROOT="${INFRA_ROOT:-/opt/infra}"
 
 _ft_init_fieldtrack_state
@@ -1391,13 +1143,13 @@ NGINX_TEMPLATE="$INFRA_ROOT/nginx/api.conf"
 INFRA_COMPOSE_NGINX="$INFRA_ROOT/docker-compose.nginx.yml"
 INFRA_COMPOSE_REDIS="$INFRA_ROOT/docker-compose.redis.yml"
 NGINX_BACKUP=""  # set inside switch_nginx()
+SWITCH_PENDING=false
 
 MAX_HISTORY=5
 MAX_HEALTH_ATTEMPTS=40
 HEALTH_INTERVAL=3
 
-# DEPLOY_HISTORY is set inside preflight() after _ft_load_env()
-DEPLOY_HISTORY=""
+DEPLOY_HISTORY="$DEPLOY_ROOT/.deploy_history"
 
 # ACTIVE/INACTIVE are set inside resolve_slot()
 ACTIVE="" ACTIVE_NAME="" INACTIVE="" INACTIVE_NAME=""
@@ -1410,11 +1162,8 @@ IMAGE=""
 # ===========================================================================
 _ft_log "msg='deploy.sh invoked' mode=$MODE auto=$AUTO_MODE sha=${IMAGE_SHA:-<none>} pid=$$"
 
+_ft_acquire_lock
 if [ "$MODE" = "rollback" ]; then
-    # For rollback we need env loaded early to find DEPLOY_HISTORY
-    _ft_load_env
-    DEPLOY_HISTORY="$DEPLOY_ROOT/.deploy_history"
     rollback
-else
-    main
 fi
+main
