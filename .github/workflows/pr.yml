@@ -81,7 +81,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          supabase start -x studio,inbucket,imgproxy,realtime,edge-runtime,logflare,vector,supavisor > /dev/null
+          supabase start -x studio,mailpit,imgproxy,realtime,edge-runtime,logflare,vector,supavisor > /dev/null
           node scripts/test-stack.mjs "fieldtrack-api:$GITHUB_SHA"
       - name: Stop the disposable Supabase stack
         if: always()
