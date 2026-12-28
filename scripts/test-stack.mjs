@@ -151,14 +151,19 @@ async function verifyWorker({ organizationId, employeeId, path }) {
 const fixture = await verifyAuthAndStorage();
 const network = docker("network", "create", "api_network");
 try {
-  const redis = docker("run", "-d", "--network", "api_network", "--name", "redis", "-p", "127.0.0.1:6379:6379", "redis:7-alpine");
+  const redis = docker("run", "-d", "--network", "api_network", "--name", "redis", "-p", "127.0.0.1:6379:6379",
+    "redis:7-alpine@sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446");
   try {
     const api = docker("run", "-d", "--network", "api_network", "--name", "api-blue",
       "--add-host", "host.docker.internal:host-gateway", "-p", "127.0.0.1:3000:3000",
       ...Object.keys(runtime).flatMap(key => ["-e", key]), image);
     try {
       await waitForReconciliation();
-      docker("run", "--rm", "--network", "api_network", "curlimages/curl:8.7.1", "-fsS", "http://api-blue:3000/health");
+      docker("exec", api, "/nodejs/bin/node", "/app/healthcheck.js");
+      docker("run", "--rm", "--network", "api_network", image, "--input-type=module", "-e", `
+        const response = await fetch("http://api-blue:3000/health", { signal: AbortSignal.timeout(5000) });
+        if (response.status !== 200) throw new Error("Network health check failed: " + response.status);
+      `);
       await verifyWorker(fixture);
       console.log("Auth hook, ES256, service-only data, private Storage, reconciliation and snapshot job passed.");
     } finally {

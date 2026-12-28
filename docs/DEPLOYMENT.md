@@ -10,6 +10,14 @@ pushes to `master` and `fieldtrack-workflows`, and manual runs have the same
 required **API CI** check: application validation, CodeQL and image validation.
 Weekly CodeQL is analysis only. There is no automatic branch sync or PAT.
 
+PRs and validation-branch pushes compare forward migrations to the merge base
+with `master`. Run `bash scripts/check-migration-history.sh origin/master HEAD`
+before review. Only the original migration tree may transition through
+`e67971b` (enum syntax, absent CI tenant, two manual SQL files). The guard
+checks those files against that exact commit and rejects further edits or
+deletions. After integration, the new base is append-only. This does not
+repair or authorize rewriting a hosted project's migration history.
+
 1. **Prepare GitHub.** Use read-only default workflow permissions. Require
    `API CI` on `master`. Restrict the `Production` environment to `master` and
    configure a reviewer. Set its `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`,
@@ -43,7 +51,7 @@ Weekly CodeQL is analysis only. There is no automatic branch sync or PAT.
    slots and history before retrying. Disable the variable to pause new releases.
 
 `update-base-images.yml` runs Mondays at 03:00 UTC or manually on `master`.
-When amd64 digests change it builds and checks TLS, then uploads a review
+When amd64 digests change it builds and runs the runtime smoke test, then uploads a review
 patch. Download and extract `base-images-<commit>`, inspect `base-images.patch`,
 run `git apply --check base-images.patch` then `git apply base-images.patch`
 on a review branch from that revision. Submit the Dockerfile through normal CI.
@@ -52,10 +60,13 @@ on a review branch from that revision. Submit the Dockerfile through normal CI.
 
 Image is built in CI and tagged by commit SHA.
 
-The Dockerfile builds with pinned Node 24 Debian-slim stages and ships a
-pinned distroless Node 24 nonroot runtime. Only a base below the libssl3
-minimum receives a Debian package overlay with matching package metadata.
-There is no shell/curl in the final runtime; health uses `healthcheck.js`.
+The builder, production dependencies and Node binary share a pinned Node 24
+Alpine linux/amd64 image. The shell-less final stage runs as UID/GID 65532
+and contains a minimal signed Alpine package set (musl, C++ runtime, system
+CAs, time zones and release metadata). APK's installed database is retained
+for Trivy. Rebuilding can pick up Alpine security updates, so promote the
+tested image by digest, never a rebuild. CI checks native Sharp JPEG decoding,
+system trust and the direct Node entrypoint. Health uses `healthcheck.js`.
 Docker health: 10 s interval, 5 s timeout, 30 s start period, five retries.
 The runtime/deploy probes assume internal API port 3000.
 

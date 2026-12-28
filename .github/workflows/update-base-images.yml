@@ -48,13 +48,11 @@ jobs:
           git diff -- Dockerfile | tee base-images.patch
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      # The Dockerfile installs dependencies and builds TypeScript. Removing
-      # the libssl overlay requires a separate review of the unmodified base.
       - name: Build the exact production Dockerfile
         if: steps.changes.outputs.changed == 'true'
         run: |
-          docker build --pull --target production -t fieldtrack-api:digest-update .
-          docker run --rm fieldtrack-api:digest-update -e "require('node:tls').createSecureContext()"
+          docker build --pull --platform linux/amd64 --target production -t fieldtrack-api:digest-update .
+          docker run --rm -i --network none fieldtrack-api:digest-update --input-type=module - < scripts/test-runtime.mjs
 
       - name: Publish the validated patch for review, never update the branch
         if: steps.changes.outputs.changed == 'true'

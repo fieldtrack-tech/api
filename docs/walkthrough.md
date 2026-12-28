@@ -14,7 +14,7 @@ Current differences from the historical sections:
 
 - ES256/JWKS verifies top-level `role`, `org_id`, `employee_id`; `sub` is the auth
   user, not necessarily employee ID. Normal repositories use the service client
-  with explicit tenant filters; anon is used for password login.
+  with explicit tenant filters; password login uses the publishable key.
 - Camera check-in requires a one-use challenge, JPEG/GPS EXIF and fresh photo/GPS
   times. Supported clients embed a visible GPS/accuracy/IST footer. Org sessions
   moved to `/admin/sessions`; `/attendance/org-sessions` returns 410.
@@ -24,10 +24,10 @@ Current differences from the historical sections:
   and retrospective visit reconciliation are not supported.
 - Current queues are Redis/BullMQ, but colon-based analytics/snapshot/DLQ job IDs
   need correction. Snapshot/RPC schema and grant parity need separate testing.
-- Docker ships a pinned distroless Node 24 nonroot runtime; gzip is in nginx,
+- Docker ships a shell-less Node 24 Alpine nonroot runtime; gzip is in nginx,
   not a registered Fastify compression plugin. CORS uses `CORS_ORIGIN`.
-- Deploy jobs are `validate`, `build-push`, `deploy`, `rollback`; neither fixed
-  sub-10-second rollback nor a blocking dependency scan is guaranteed.
+- `API CI` requires application, CodeQL and image checks, including a blocking
+  image scan. Opted-in releases deploy by digest; recovery runs on the VPS.
 - API health is bootstrap liveness; readiness is JSON. Monitoring configuration
   does not currently provision Tempo, a Grafana proxy or valid readiness scraping.
 - Local audit checks: 552 API tests, web build and 11 selfie tests passed; Android

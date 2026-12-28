@@ -26,12 +26,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Protect existing migrations
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/fieldtrack-workflows'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git diff --no-renames --exit-code --name-status --diff-filter=MDT "$BASE...$HEAD" -- supabase/migrations
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/master' }}
+        run: bash scripts/check-migration-history.sh "$BASE" "$GITHUB_SHA"
+      - run: bash tests/integration/migration-history.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -68,12 +67,7 @@ jobs:
         run: |
           docker build --pull --platform linux/amd64 --target production \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "fieldtrack-api:$GITHUB_SHA" .
-          docker run --rm "fieldtrack-api:$GITHUB_SHA" -e '
-            require("node:tls").createSecureContext();
-            const assert = require("node:assert/strict");
-            assert.notEqual(process.getuid(), 0);
-            assert.throws(() => require.resolve("@fastify/jwt"), { code: "MODULE_NOT_FOUND" });
-          '
+          docker run --rm -i --network none "fieldtrack-api:$GITHUB_SHA" --input-type=module - < scripts/test-runtime.mjs
       - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
           version: 3.8.0
