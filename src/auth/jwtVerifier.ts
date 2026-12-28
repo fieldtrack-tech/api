@@ -1,6 +1,10 @@
 import jwksClient from "jwks-rsa";
 import jwt from "jsonwebtoken";
-import type { JwtPayload as JoseJwtPayload } from "jsonwebtoken";
+import type {
+  GetPublicKeyOrSecret,
+  JwtHeader,
+  JwtPayload as JoseJwtPayload,
+} from "jsonwebtoken";
 import { env } from "../config/env.js";
 
 const { verify, decode } = jwt;
@@ -32,9 +36,8 @@ const client = jwksClient({
  * @param header - JWT header (must include 'kid' for JWKS lookup)
  * @param callback - callback(err, key)
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const getKey = (header: any, callback: any): void => {
-  const kid = (header as Record<string, string>).kid;
+const getKey: GetPublicKeyOrSecret = (header: JwtHeader, callback) => {
+  const kid = header.kid;
   
   // Fail fast if kid is missing — prevents falling back to cached key or default key
   if (!kid) {
@@ -132,8 +135,7 @@ export async function verifySupabaseToken(
       return;
     }
     
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const header = decodedWithHeader.header as any;
+    const header = decodedWithHeader.header;
     
     // Defensive Step 2: Validate algorithm in header (before signature verification)
     if (header.alg !== "ES256") {

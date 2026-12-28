@@ -11,7 +11,7 @@ const testState = vi.hoisted(() => {
   const createQuery = (table: string) => {
     let from = 0;
     let to = Number.MAX_SAFE_INTEGER;
-    const builder: Record<string, any> = {};
+    const builder: Record<string, unknown> = {};
     for (const method of ["select", "eq", "order"]) {
       builder[method] = vi.fn(() => builder);
     }

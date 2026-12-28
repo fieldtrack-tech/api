@@ -21,6 +21,7 @@
 
 import { Queue } from "bullmq";
 import { getRedisConnectionOptions } from "../config/redis.js";
+import { env } from "../config/env.js";
 import { standardJobOptions } from "../lib/queue.js";
 
 // ─── Job Payload Types ────────────────────────────────────────────────────────
@@ -113,6 +114,7 @@ function getSnapshotFailedQueue(): Queue<SnapshotFailedJobData, void, "dead-lett
 }
 
 export async function getSnapshotQueueDepth(): Promise<number> {
+  if (!env.WORKERS_ENABLED) return 0;
   return getSnapshotQueue().getWaitingCount();
 }
 
@@ -122,6 +124,7 @@ export async function moveSnapshotToDeadLetter(
   jobData: SnapshotJobData,
   reason: string,
 ): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   await getSnapshotFailedQueue().add("dead-letter", {
     originalData: jobData,
     failedAt: new Date().toISOString(),
@@ -138,6 +141,7 @@ export async function moveSnapshotToDeadLetter(
  */
 
 export async function enqueueCheckIn(data: Omit<CheckInJobData, "type">): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   const full: CheckInJobData = { type: "CHECK_IN", ...data };
   await getSnapshotQueue().add("snapshot", full, {
     jobId: `checkin-${data.sessionId}`,
@@ -145,6 +149,7 @@ export async function enqueueCheckIn(data: Omit<CheckInJobData, "type">): Promis
 }
 
 export async function enqueueCheckOut(data: Omit<CheckOutJobData, "type">): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   const full: CheckOutJobData = { type: "CHECK_OUT", ...data };
   await getSnapshotQueue().add("snapshot", full, {
     jobId: `checkout-${data.sessionId}`,
@@ -159,6 +164,7 @@ export async function enqueueCheckOut(data: Omit<CheckOutJobData, "type">): Prom
 export async function enqueueLocationUpdate(
   data: Omit<LocationUpdateJobData, "type">,
 ): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   const full: LocationUpdateJobData = { type: "LOCATION_UPDATE", ...data };
   await getSnapshotQueue().add("snapshot", full, {
     jobId: `loc-${data.sessionId}-${Date.parse(data.recordedAt)}`,
@@ -168,6 +174,7 @@ export async function enqueueLocationUpdate(
 export async function enqueueExpenseCreated(
   data: Omit<ExpenseCreatedJobData, "type">,
 ): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   const full: ExpenseCreatedJobData = { type: "EXPENSE_CREATED", ...data };
   await getSnapshotQueue().add("snapshot", full, {
     jobId: `exp-created-${data.expenseId}`,
@@ -179,6 +186,7 @@ export async function enqueueExpenseResolved(
     resolution: "EXPENSE_APPROVED" | "EXPENSE_REJECTED";
   },
 ): Promise<void> {
+  if (!env.WORKERS_ENABLED) return;
   const full: ExpenseResolvedJobData = {
     type: data.resolution,
     employeeId: data.employeeId,

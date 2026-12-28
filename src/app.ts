@@ -191,7 +191,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   // SSE has immediate in-process delivery plus Redis fanout for connections
   // pinned to another API process/blue-green slot. Keep unit/integration tests
   // isolated from external Redis; production Redis failures remain non-fatal.
-  if (env.APP_ENV !== "test") {
+  if (env.APP_ENV !== "test" && env.APP_ENV !== "ci") {
     sseEventBus.start((error) => {
       app.log.warn({ err: error }, "SSE Redis pub/sub error");
     });

@@ -5,47 +5,57 @@ VPS or database.
 
 ## CI/CD Flow (GitHub Actions)
 
-Primary workflow: `.github/workflows/deploy.yml`
+`.github/workflows/pr.yml` is the only release entry point. PRs to `master`,
+pushes to `master` and `fieldtrack-workflows`, and manual runs have the same
+required **API CI** check: application validation, CodeQL and image validation.
+Weekly CodeQL is analysis only. There is no automatic branch sync or PAT.
 
-Pipeline behavior:
+1. **Prepare GitHub.** Use read-only default workflow permissions. Require
+   `API CI` on `master`. Restrict the `Production` environment to `master` and
+   configure a reviewer. Set its `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`,
+   `VPS_KNOWN_HOSTS` and optional `VPS_SSH_PORT` (default 22). Obtain the host
+   public key through the console, not a scan on the deployment connection.
+   Use `[host]:port` in the known-hosts line for a nonstandard port. Allow the
+   repository's release job to write its GHCR package and attestations.
+2. **Prepare the host.** Bootstrap infra first. As the deploy user, clone the
+   API on clean `master` in `$HOME/api`, provision an untracked mode-600 `.env`
+   from `.env.example`, and grant Docker and GHCR pull access. Confirm the
+   runner can reach SSH; do not enable releases while connections time out.
+3. **Validate without deployment.** Run **API validation and release** on
+   `master` without checking `deploy`. CI uses synthetic configuration for
+   unit tests and bootstrap. A separate ephemeral runner starts only the local
+   API migration tree, Supabase Auth and Storage, and Redis. It exercises the
+   built container, a completed snapshot job and reconciliation metrics.
+   npm audit and Trivy block high/critical runtime and image findings. Review
+   CodeQL findings separately: a successful run confirms analysis completed.
+4. **Enable releases.** Set repository Actions variable
+   `PRODUCTION_DEPLOY_ENABLED=true`. Pushes to `master` now release after
+   validation. For a manual release, select `master` and check `deploy`; this
+   repeats all checks including CodeQL at that revision. Approve the protected
+   job. Approval delays beyond artifact retention (two days) require a new run.
+5. **Verify.** The called `deploy.yml` checks current `master`, loads the
+   tested image, preflights SSH, publishes the full SHA tag, pulls the returned
+   GHCR manifest digest and compares the local image identities. It attests
+   the manifest and sends `commit@sha256:digest` over pinned SSH. The VPS
+   locks the checkout, checks the fetched tip again, fast-forwards without
+   overwriting local state, runs readiness and deploys by digest. Verify routed
+   `/health`, metrics, worker processing and login. On disconnect, inspect both
+   slots and history before retrying. Disable the variable to pause new releases.
 
-1. `validate`: resolve the SHA, verify the deep scan, typecheck, audit runtime
-   dependencies, replay migrations, check field SQL, bootstrap and run tests.
-2. `build-push`: build and scan the production image, check Node/TLS, record digest/provenance
-   and push full/short SHA tags to GHCR. PR digest comparison is advisory.
-3. `deploy`: use one SSH session to sync the exact commit, run VPS preflight,
-   deploy and verify the active container and routed health.
-4. `sync-beta`: fast-forward an existing `beta` to the exact deployed SHA.
-   Missing or divergent branches are left alone. A sync failure does not undo
-   an already successful deployment.
-
-Only a successful deep scan triggered by a push to `master` starts an automatic
-release. The weekly scan does not deploy. Manual dispatch must use the `master`
-branch and requires a successful deep scan of the exact commit. A successful
-CodeQL run means the analysis completed, not that every finding was resolved.
-
-PR validation and production deployment block on `npm audit --omit=dev
---audit-level=high` and a Trivy HIGH/CRITICAL scan of the production image.
-The PR CodeQL scan runs separately in `.github/workflows/codeql.yml`.
-
-Pushes to `beta` use `FIELDTRACK_PAT` to maintain a release PR into `master`.
-The workflow requests squash auto-merge only if GitHub reports required status
-checks; enable auto-merge and configure all release checks before relying on it.
-Squash merges can leave the branches divergent. Reconcile them by review.
-
-`update-base-images.yml` runs Mondays at 03:00 UTC on the default branch or
-manually on a selected branch. It only builds when pinned digests change,
-checks TLS and pushes the tested Dockerfile directly with `[skip ci]`. Branch
-rules can reject that push. Removing the libssl overlay requires a separate
-review of the unmodified distroless image.
+`update-base-images.yml` runs Mondays at 03:00 UTC or manually on `master`.
+When amd64 digests change it builds and checks TLS, then uploads a review
+patch. Download and extract `base-images-<commit>`, inspect `base-images.patch`,
+run `git apply --check base-images.patch` then `git apply base-images.patch`
+on a review branch from that revision. Submit the Dockerfile through normal CI.
 
 ## Docker Build and Runtime
 
 Image is built in CI and tagged by commit SHA.
 
-The Dockerfile builds with pinned Node 24.2.0 Debian-slim stages and ships a
-pinned distroless Node 24 nonroot runtime. It includes an explicit libssl overlay
-stage. There is no shell/curl in the final runtime; health uses `healthcheck.js`.
+The Dockerfile builds with pinned Node 24 Debian-slim stages and ships a
+pinned distroless Node 24 nonroot runtime. Only a base below the libssl3
+minimum receives a Debian package overlay with matching package metadata.
+There is no shell/curl in the final runtime; health uses `healthcheck.js`.
 Docker health: 10 s interval, 5 s timeout, 30 s start period, five retries.
 The runtime/deploy probes assume internal API port 3000.
 
@@ -102,16 +112,17 @@ fatal: inspect nginx and both slots before removing a container or retrying.
 
 The old container stays available until the replacement passes direct and
 routed `/health` and stability checks. If the old container itself is down,
-a normal deploy can reinstall the newest successful SHA (history line 1)
+a normal deploy can reinstall the newest successful release (history line 1)
 once. A recovered release still exits nonzero. Explicit `--rollback` selects
 line 2, the prior successful release, and `--auto` only skips confirmation.
 
 ## Manual Deploy Commands
 
 ```bash
-./scripts/deploy.sh <sha>
-./scripts/deploy.sh --rollback
-./scripts/deploy.sh --rollback --auto
+# Use the full commit and registry manifest digest from the release summary.
+bash scripts/deploy.sh "$COMMIT_SHA@$MANIFEST_DIGEST"
+bash scripts/deploy.sh --rollback
+bash scripts/deploy.sh --rollback --auto
 ```
 
 ## Prerequisites on VPS
@@ -129,6 +140,14 @@ Without these, API deployment will fail preflight validation.
 
 - Back up and test migrations in a disposable/staging Supabase environment.
   Do not run `supabase db reset --linked --yes` on a company database.
+- Never merge the standalone Android and API migration directories. Version
+  numbers overlap with different SQL. Identify the owning project and compare
+  installed migration history before applying any changes. The API hook issues
+  application roles (`EMPLOYEE`/`ADMIN`), not the PostgREST `authenticated`
+  role. The API uses privileged, tenant-scoped repositories. CI checks access
+  for anonymous and unprovisioned authenticated users, not general direct
+  table access with those application roles. Validate any direct clients
+  separately; do not grant extra roles or disable RLS to make a check pass.
 - The local forward migration chain now replays all 35 versions in isolated
   PGlite after correcting baseline/version history and keeping rollback SQL out
   of the forward sequence. This does not establish parity with an existing

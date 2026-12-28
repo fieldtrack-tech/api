@@ -3,7 +3,7 @@
 # deploy.sh — FieldTrack API Deploy + Rollback (unified)
 #
 # Usage:
-#   deploy.sh <sha>                  # deploy a specific image SHA
+#   deploy.sh <commit>@sha256:<digest>  # deploy a registry manifest
 #   deploy.sh --rollback             # interactive rollback to previous SHA
 #   deploy.sh --rollback --auto      # explicit non-interactive rollback
 #
@@ -51,6 +51,7 @@ trap '_ft_trap_err "$LINENO"' ERR
 MODE="deploy"
 AUTO_MODE=false
 IMAGE_SHA=""
+RELEASE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -58,12 +59,28 @@ while [[ $# -gt 0 ]]; do
         --auto)     AUTO_MODE=true;  shift ;;
         -*)
             printf '[ERROR] Unknown option: %s\n' "$1" >&2
-            printf 'Usage: deploy.sh <sha> | deploy.sh --rollback [--auto]\n' >&2
+            printf 'Usage: deploy.sh <commit>@sha256:<digest> | deploy.sh --rollback [--auto]\n' >&2
             exit 2
             ;;
-        *)          IMAGE_SHA="$1"; shift ;;
+        *)          [[ -z "$RELEASE" ]] || { echo "Unexpected release argument" >&2; exit 2; }
+                    RELEASE="$1"; shift ;;
     esac
 done
+
+select_release() {
+    local target="$1"
+    if [[ "$target" =~ ^([0-9a-f]{40})@(sha256:[0-9a-f]{64})$ ]]; then
+        IMAGE_SHA="${BASH_REMATCH[1]}"
+        IMAGE="ghcr.io/fieldtrack-tech/api@${BASH_REMATCH[2]}"
+    elif [[ "$MODE" != deploy && "$target" =~ ^[0-9a-f]{7,64}$ ]]; then
+        # Only historical rollback/recovery entries may resolve a mutable tag.
+        IMAGE_SHA="$target"
+        IMAGE="ghcr.io/fieldtrack-tech/api:$target"
+    else
+        return 1
+    fi
+    RELEASE="$target"
+}
 
 # ---------------------------------------------------------------------------
 # DEPLOY ID + TIMING (set here so all functions and log lines share them)
@@ -572,6 +589,13 @@ pull_image() {
         _ft_log "level=ERROR msg='image pull failed' image=$IMAGE"
         _ft_exit 1 "DEPLOY_FAILED_SAFE" "reason=image_pull_failed image=$IMAGE"
     fi
+    if [[ "$RELEASE" == *@* ]]; then
+        local revision
+        if ! revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE") \
+            || [[ "$revision" != "$IMAGE_SHA" ]]; then
+            _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=image_revision_mismatch image=$IMAGE"
+        fi
+    fi
     _ft_log "msg='image pulled' image=$IMAGE"
     _ft_phase_end "PULL_IMAGE"
 }
@@ -679,7 +703,7 @@ idempotency_check() {
     if [ "$running_image" = "$IMAGE" ] && [ "$(_ft_nginx_upstream)" = "$ACTIVE_NAME" ]; then
         if _ft_health_ok "http://$ACTIVE_NAME:$APP_PORT/health" && _ft_nginx_route_health_ok; then
             if [ ! -f "$ACTIVE_SLOT_FILE" ] || [ "$(<"$ACTIVE_SLOT_FILE")" != "$ACTIVE" ] \
-                || [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$IMAGE_SHA" ]; then
+                || [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$RELEASE" ]; then
                 _record_release "$ACTIVE" "$ACTIVE_NAME"
             fi
             _ft_log "msg='target SHA already running and healthy — nothing to do' container=$ACTIVE_NAME"
@@ -942,12 +966,10 @@ _recover_switch() {
         _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=no_recovery_target"
     fi
     last_good=$(head -n 1 "$DEPLOY_HISTORY")
-    if [[ ! "$last_good" =~ ^[0-9a-f]{7,64}$ || "$last_good" = "$IMAGE_SHA" ]]; then
+    MODE="recovery"
+    if [[ "$last_good" = "$RELEASE" ]] || ! select_release "$last_good"; then
         _ft_exit 2 "DEPLOY_FAILED_FATAL" "reason=invalid_recovery_target"
     fi
-    MODE="recovery"
-    IMAGE_SHA="$last_good"
-    IMAGE="ghcr.io/fieldtrack-tech/api:$IMAGE_SHA"
     _FT_DEPLOY_RESULT="FAILED_PRE_SWITCH"
     _ft_log "msg='reinstalling last successful image' sha=$IMAGE_SHA"
     pull_image
@@ -991,10 +1013,10 @@ _record_release() {
     mv "$snap_tmp" "$LAST_GOOD_FILE"
 
     # Deploy history (rolling, atomic)
-    if [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$IMAGE_SHA" ]; then
+    if [ ! -s "$DEPLOY_HISTORY" ] || [ "$(head -n 1 "$DEPLOY_HISTORY")" != "$RELEASE" ]; then
         local hist_tmp
         hist_tmp=$(mktemp "${DEPLOY_HISTORY}.XXXXXX")
-        echo "$IMAGE_SHA" > "$hist_tmp"
+        echo "$RELEASE" > "$hist_tmp"
         if [ -f "$DEPLOY_HISTORY" ]; then
             head -n $(( MAX_HISTORY - 1 )) "$DEPLOY_HISTORY" >> "$hist_tmp"
         fi
@@ -1035,15 +1057,7 @@ deploy_candidate() {
 # main — full blue-green deploy flow
 # ---------------------------------------------------------------------------
 main() {
-    # Validate SHA in deploy mode (not needed for rollback — resolved before calling main)
-    if [ -z "$IMAGE_SHA" ] || [ "$IMAGE_SHA" = "latest" ]; then
-        printf '[DEPLOY] ts=%s state=INIT level=ERROR msg="image SHA required"\n' \
-            "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" >&2
-        exit 2
-    fi
-
-    IMAGE="ghcr.io/fieldtrack-tech/api:$IMAGE_SHA"
-    _ft_log "msg='deploy started' mode=$MODE sha=$IMAGE_SHA deploy_id=$DEPLOY_ID pid=$$ start_ts=$START_TS"
+    _ft_log "msg='deploy started' mode=$MODE release=$RELEASE deploy_id=$DEPLOY_ID pid=$$ start_ts=$START_TS"
 
     preflight
     ensure_network
@@ -1098,8 +1112,9 @@ rollback() {
     printf '\n'
 
     printf 'Validating rollback image exists...\n'
-    if ! docker manifest inspect "ghcr.io/fieldtrack-tech/api:$previous_sha" >/dev/null 2>&1; then
-        printf '[ERROR] Rollback image not found in registry: ghcr.io/fieldtrack-tech/api:%s\n' "$previous_sha" >&2
+    select_release "$previous_sha" || _ft_exit 2 "DEPLOY_FAILED_SAFE" "reason=invalid_rollback_target"
+    if ! docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+        printf '[ERROR] Rollback image not found in registry: %s\n' "$IMAGE" >&2
         exit 1
     fi
     printf '✓ Rollback image verified.\n\n'
@@ -1116,7 +1131,6 @@ rollback() {
     fi
 
     printf '\nStarting rollback to: %s\n\n' "$previous_sha"
-    IMAGE_SHA="$previous_sha"
 }
 
 # ===========================================================================
@@ -1154,8 +1168,17 @@ DEPLOY_HISTORY="$DEPLOY_ROOT/.deploy_history"
 # ACTIVE/INACTIVE are set inside resolve_slot()
 ACTIVE="" ACTIVE_NAME="" INACTIVE="" INACTIVE_NAME=""
 
-# IMAGE is set inside main()
+# Both manual and automated releases use the same registry reference.
 IMAGE=""
+if [ "$MODE" = deploy ]; then
+    if [ "$AUTO_MODE" = true ] || ! select_release "$RELEASE"; then
+        echo "Expected <40-character commit>@sha256:<64-character manifest digest>" >&2
+        exit 2
+    fi
+elif [ -n "$RELEASE" ]; then
+    echo "Rollback uses deployment history, not a release argument" >&2
+    exit 2
+fi
 
 # ===========================================================================
 # ENTRY POINT

@@ -8,10 +8,11 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc",
     "typecheck": "tsc --noEmit",
+    "typecheck:test": "tsc --project tsconfig.test.json --noEmit",
     "ci:bootstrap": "tsx scripts/ci-bootstrap-check.ts",
-    "lint": "eslint src/modules --ext .ts",
+    "lint": "eslint src tests --ext .ts",
     "start": "node dist/server.js",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -73,7 +74,7 @@
   "overrides": {
     "protobufjs": "7.6.6",
     "fast-uri": "3.1.9",
-    "ws": ">=8.21.0",
+    "ws": "^8.23.4",
     "brace-expansion@^5": "5.1.0",
     "nanoid@^5": "5.1.16",
     "@grpc/grpc-js": "1.14.7",

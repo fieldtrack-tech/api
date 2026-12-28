@@ -68,14 +68,14 @@ Core configuration keys (required values and safe defaults are detailed in the e
 - `APP_ENV`
 - `PORT`
 - `SUPABASE_URL`
-- `SUPABASE_ANON_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY`
+- `SUPABASE_PUBLISHABLE_KEY` (Auth exchanges)
+- `SUPABASE_SECRET_KEY` (privileged server operations only)
 - `REDIS_URL`
 - `API_BASE_URL`
 - `APP_BASE_URL`
 - `CORS_ORIGIN`
 
-`SUPABASE_JWT_SECRET` is used by the test harness, not the production verifier.
+Neither tests nor the API need a shared Supabase JWT signing secret.
 Production verification uses ES256/JWKS and requires top-level `role`, `org_id`
 and, for employees, `employee_id` claims. URL/CORS requirements are
 production-specific; see `docs/env-contract.md` for the complete defaults.
@@ -131,19 +131,12 @@ Full endpoint contract and examples: `docs/API_REFERENCE.md`.
 
 ## Deployment Summary
 
-Production deploy is driven by GitHub Actions and `scripts/deploy.sh`.
-
-High-level flow:
-
-1. `validate`: CodeQL result gate for workflow-run deployments, contracts, bootstrap, typecheck and tests
-2. `build-push`: build the digest-pinned distroless image, check TLS and push SHA tags to GHCR
-3. `deploy`: VPS preflight, blue-green switch, health checks and recovery under one routing lock
-4. `sync-beta`: fast-forward an existing `beta` branch only after deployment succeeds
-
-Manual workflow dispatch skips the `workflow_run` event check but still requires
-a successful CodeQL deep scan for the exact `master` SHA. The deployment
-workflow also blocks on `npm audit --omit=dev --audit-level=high` and a Trivy
-scan of the production image for HIGH/CRITICAL vulnerabilities.
+`API CI` requires application checks, CodeQL and a single tested production image.
+Routine validation uses local fixtures and disposable services, not hosted credentials.
+Set `PRODUCTION_DEPLOY_ENABLED=true` only after configuring the `Production`
+environment and VPS as described in [the deployment guide](docs/DEPLOYMENT.md).
+Only a current `master` push or a manual `master` run with **deploy** selected
+can publish the scanned image, attest its GHCR digest and switch the VPS slot.
 
 Liveness gate is `/health` (not `/ready`).
 

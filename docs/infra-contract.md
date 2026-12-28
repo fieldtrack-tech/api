@@ -103,6 +103,8 @@ subnet, which may not match the external `api_network` subnet.
 
 ## API Deploy Script Invariants
 
+- `deploy.sh` pulls new releases as `ghcr.io/fieldtrack-tech/api@sha256:<digest>`.
+  The `api.sha` label remains the source commit used by infra slot verification.
 - `deploy.sh` **never** starts infra services (nginx, Redis) — only renders and reloads nginx config
 - API containers run `--network api_network` with **no** `-p` (host port) bindings
 - API nginx switches normally use `docker exec nginx nginx -t` followed by a

@@ -19,6 +19,9 @@ if flock -n "$FIELDTRACK_ROUTING_LOCK_FILE" true; then
 fi
 case "$1" in
     network|pull|manifest|logs|stop) ;;
+    image)
+        [[ "$2" == inspect && "$*" == *org.opencontainers.image.revision* ]]
+        if [[ "$scenario" == wrong-revision ]]; then echo mismatch; else echo "${candidate%@*}"; fi ;;
     ps) find . -maxdepth 1 -name 'api-*' -printf '%f\n' ;;
     inspect)
         case "$*" in
@@ -39,7 +42,7 @@ case "$1" in
                     exit 0
                 fi
                 if [[ "$scenario" == recovery-fails ]]; then exit 1; fi
-                if grep -q "$candidate" "$(cat loaded)" && [[ "$scenario" != *success ]]; then
+                if grep -Fq "${candidate#*@}" "$(cat loaded)" && [[ "$scenario" != *success ]]; then
                     if [[ "$scenario" != stability || -e checked ]]; then
                         printf '{"status":"ok"}\n503'
                         exit 0
@@ -69,7 +72,9 @@ case "$1" in
 esac
 MOCK
 chmod +x "$work/docker"
-export candidate=abcdef1
+export candidate
+candidate="$(printf 'a%.0s' {1..40})@sha256:$(printf 'b%.0s' {1..64})"
+previous="${candidate%@*}@sha256:$(printf 'c%.0s' {1..64})"
 image=ghcr.io/fieldtrack-tech/api
 fixture() {
     export scenario="$1" DEPLOY_ROOT="$work/$1"
@@ -106,19 +111,31 @@ run_deploy() {
     echo "Passed: $scenario"
 }
 
+fixture invalid-release
+run_deploy 2 'manifest digest' 123abcd
+run_deploy 2 'manifest digest' "${candidate%?}"
+[[ ! -e calls ]]
+
 fixture preflight
 rm .env
 run_deploy 1 missing_env_file "$candidate"
 [[ ! -f calls ]]
 
+fixture wrong-revision
+run_deploy 2 image_revision_mismatch "$candidate"
+[[ ! -e api-green && "$(<.deploy_history)" == $'123abcd\n987abcd' ]]
+
 fixture noop
-run_deploy 0 idempotent_noop 123abcd
+echo "$image@${previous#*@}" > api-blue
+echo "$previous" > .deploy_history
+run_deploy 0 idempotent_noop "$previous"
 [[ ! -e reloaded && ! -e api-green ]]
 
 fixture interrupted
+echo "$image@${previous#*@}" > api-blue
 echo 987abcd > .deploy_history
-run_deploy 0 idempotent_noop 123abcd
-[[ ! -e reloaded && "$(<.deploy_history)" == $'123abcd\n987abcd' ]]
+run_deploy 0 idempotent_noop "$previous"
+[[ ! -e reloaded && "$(<.deploy_history)" == "$previous"$'\n987abcd' ]]
 
 fixture bootstrap
 run_deploy 1 maintenance_restored=true "$candidate"
@@ -151,14 +168,33 @@ fixture recovery-fails
 run_deploy 2 DEPLOY_FAILED_FATAL "$candidate"
 [[ "$(grep -c '^pull ' calls)" == 2 && "$(<.deploy_history)" == $'123abcd\n987abcd' ]]
 
+fixture recovery-digest
+echo "$previous" > .deploy_history
+echo "$image@${previous#*@}" > api-blue
+run_deploy 1 DEPLOY_FAILED_ROLLBACK "$candidate"
+[[ "$(<api-green)" == "$image@${previous#*@}" && "$(<.deploy_history)" == "$previous" ]]
+[[ "$(grep -c '^pull ' calls)" == 2 ]]
+
 fixture rollback
 run_deploy 0 DEPLOY_SUCCESS --rollback --auto
 [[ "$(<api-green)" == "$image:987abcd" && "$(<state/active-slot)" == green ]]
+
+fixture rollback-digest
+printf '%s\n%s\n' "$candidate" "$previous" > .deploy_history
+run_deploy 0 DEPLOY_SUCCESS --rollback --auto
+[[ "$(<api-green)" == "$image@${previous#*@}" && "$(head -1 .deploy_history)" == "$previous" ]]
+grep -Fxq "manifest inspect $image@${previous#*@}" calls
+
+fixture invalid-rollback
+printf '123abcd\nlatest\n' > .deploy_history
+run_deploy 2 invalid_rollback_target --rollback --auto
+[[ ! -e calls ]]
 
 fixture success
 echo green > state/active-slot
 touch infra/nginx/backup/api.conf.bak.{keep,1000000001,1000000002,1000000003,1000000004,1000000005}
 run_deploy 0 DEPLOY_SUCCESS "$candidate"
-[[ "$(<loaded)" == api-green && "$(<api-green)" == "$image:$candidate" && ! -e api-blue ]]
-[[ "$(<state/active-slot)" == green && "$(<.deploy_history)" == $'abcdef1\n123abcd\n987abcd' ]]
+[[ "$(<loaded)" == api-green && "$(<api-green)" == "$image@${candidate#*@}" && ! -e api-blue ]]
+[[ "$(<state/active-slot)" == green && "$(<.deploy_history)" == "$candidate"$'\n123abcd\n987abcd' ]]
+grep -Fq -- "--label api.sha=${candidate%@*} " calls
 [[ -f infra/nginx/backup/api.conf.bak.keep && ! -e infra/nginx/backup/api.conf.bak.1000000001 ]]

@@ -17,13 +17,10 @@
 
 # ---- Stage 1: Build --------------------------------------------------------
 # Pinned to specific version to prevent supply chain attacks.
-# Digest pinned to linux/amd64 manifest (resolved 2026-12-28).
-# To rotate: docker manifest inspect node:24.2.0-bookworm-slim
-#   and replace the sha256 below with the current amd64 digest.
-FROM node:24.2.0-bookworm-slim@sha256:1a6a7b2e2e2c80a6973f57aa8b0c6ad67a961ddbc5ef326c448e133f93564ff9 AS builder
+# Weekly review patches resolve the Node 24 linux/amd64 manifest.
+FROM node:24-bookworm-slim@sha256:1e2a191da7ef812346099744c3eabe9206ad21fdde53e9c2f5d2eaa76aeb60e0 AS build-base
 
-# Cache buster: force rebuild when package-lock.json changes.
-ARG CACHE_BUSTER=1
+FROM build-base AS builder
 
 WORKDIR /workspace
 
@@ -39,10 +36,7 @@ RUN npm run build
 
 # ---- Stage 2: Production dependencies -------------------------------------
 # Separate stage: installs --omit=dev so distroless never needs npm or a shell.
-FROM node:24.2.0-bookworm-slim@sha256:1a6a7b2e2e2c80a6973f57aa8b0c6ad67a961ddbc5ef326c448e133f93564ff9 AS runtime-deps
-
-# Cache buster: force rebuild when package-lock.json changes.
-ARG CACHE_BUSTER=1
+FROM build-base AS runtime-deps
 
 WORKDIR /workspace
 
@@ -52,52 +46,42 @@ RUN npm ci --omit=dev \
   && npm cache clean --force
 
 # ---- Stage 2.5a: Distroless metadata alias --------------------------------
-# Provides /var/lib/dpkg from the pinned distroless image so security-patches
-# can carry-forward ONLY the distroless package list (not the full bookworm-slim
-# set). No commands are run here; this stage exists solely for COPY --from.
+# Use the same runtime base for the package version check and final image.
 FROM gcr.io/distroless/nodejs24-debian12:nonroot@sha256:6c75c6e4771c2ea5f02aaf991abdc77391acd3a580accd9d7b68651f12c60dc0 AS distroless-meta
 
 # ---- Stage 2.5b: Security patches -----------------------------------------
 # CVE-2026-45447: libssl3 Heap Use-After-Free in OpenSSL PKCS7_verify(); fixed in 3.0.20-1~deb12u2.
-# The pinned distroless digest (sha256:6c75c6e...) was published before that fix
-# landed in the upstream image. This stage:
-#   (a) installs the patched libssl3 / libcrypto shared libraries, and
-#   (b) updates the version string in the distroless dpkg metadata to match the
-#       patched libraries.
-# Handles both /var/lib/dpkg/status and /var/lib/dpkg/status.d/* layouts.
-#
-# Remove this stage once the distroless base image is upgraded to a version that
-# bundles libssl3 >= 3.0.20-1~deb12u2.
-FROM node:24.2.0-bookworm-slim@sha256:1a6a7b2e2e2c80a6973f57aa8b0c6ad67a961ddbc5ef326c448e133f93564ff9 AS security-patches
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends "libssl3=3.0.20-1~deb12u2" \
-  && rm -rf /var/lib/apt/lists/*
-
-# Carry the distroless dpkg metadata into this shell-capable stage so the
-# version string can be patched without needing a shell in the final image.
-COPY --from=distroless-meta /var/lib/dpkg /tmp/distroless-dpkg/
-
-# Patch every occurrence of the old libssl3 version across all dpkg metadata
-# files (handles both /var/lib/dpkg/status and /var/lib/dpkg/status.d/* formats).
-# Uses a broad pattern (3.0.1x → 3.0.20) so the replacement works regardless of
-# which intermediate version is embedded in the pinned distroless image — the
-# pinned digest (sha256:6c75c6e...) ships 3.0.18, but any 3.0.1x will match.
-# The || true prevents a build failure if the distroless image already ships >= 3.0.20.
-RUN find /tmp/distroless-dpkg -type f -exec \
-      sed -i 's/3\.0\.1[0-9]\(-[0-9]*\)\{0,1\}\(~deb12u[0-9]*\)\{0,1\}/3.0.20-1~deb12u2/g' {} \; \
-    || true
+# Extract one authenticated Debian package with its own metadata, never a
+# version-string substitution across the unrelated distroless package database.
+FROM build-base AS security-patches
+COPY --from=distroless-meta /var/lib/dpkg/status.d/libssl3 /tmp/base-libssl3
+WORKDIR /tmp/patch
+RUN set -eu; \
+    base="$(awk '/^Version: / {print $2}' /tmp/base-libssl3)"; \
+    test -n "$base"; \
+    mkdir -p /overlay; \
+    if dpkg --compare-versions "$base" lt '3.0.20-1~deb12u2'; then \
+      apt-get update; \
+      apt-get download libssl3:amd64; \
+      deb="$(echo libssl3_*_amd64.deb)"; \
+      version="$(dpkg-deb -f "$deb" Version)"; \
+      dpkg --compare-versions "$version" ge '3.0.20-1~deb12u2'; \
+      dpkg-deb -x "$deb" /overlay; \
+      dpkg-deb -e "$deb" /tmp/control; \
+      status=/overlay/var/lib/dpkg/status.d; \
+      mkdir -p "$status"; \
+      cp /tmp/control/control "$status/libssl3"; \
+      cp /tmp/control/md5sums "$status/libssl3.md5sums"; \
+      cd /overlay; md5sum -c /tmp/control/md5sums; \
+    fi
 
 # ---- Stage 3: Production (distroless) -------------------------------------
 # gcr.io/distroless/nodejs24-debian12:nonroot contains only:
 #   • Node.js 24 runtime binary (at /nodejs/bin/node)
 #   • Minimal glibc + libssl from Debian 12
 #   • No shell, no package manager, no OS utilities
-# Digest pinned to linux/amd64 manifest (resolved 2026-12-28).
-# To rotate: docker manifest inspect gcr.io/distroless/nodejs24-debian12:nonroot
-#   and replace the sha256 below with the current amd64 digest.
 # ENTRYPOINT is ["/nodejs/bin/node"]; CMD supplies the script path argument.
-FROM gcr.io/distroless/nodejs24-debian12:nonroot@sha256:6c75c6e4771c2ea5f02aaf991abdc77391acd3a580accd9d7b68651f12c60dc0 AS production
+FROM distroless-meta AS production
 
 WORKDIR /app
 
@@ -115,14 +99,7 @@ COPY --from=builder /workspace/dist ./dist
 # Healthcheck script — uses Node built-in http (curl not available in distroless).
 COPY healthcheck.js ./healthcheck.js
 
-# Overlay patched libssl3 (CVE-2026-45447 — fixed in 3.0.20-1~deb12u2).
-# Replaces the vulnerable shared libraries bundled in the distroless base and
-# overlays matching patched dpkg metadata.
-# Remove these three COPY lines (and stages 2.5a / 2.5b) once the distroless
-# digest is rotated to include libssl3 >= 3.0.20-1~deb12u2.
-COPY --from=security-patches /usr/lib/x86_64-linux-gnu/libssl.so.3    /usr/lib/x86_64-linux-gnu/libssl.so.3
-COPY --from=security-patches /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3
-COPY --from=security-patches /tmp/distroless-dpkg/                    /var/lib/dpkg/
+COPY --from=security-patches /overlay/ /
 
 EXPOSE 3000
 

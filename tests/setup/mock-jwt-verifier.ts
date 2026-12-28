@@ -11,10 +11,10 @@ import { vi } from "vitest";
  *
  * Scope:
  *   - Applied globally to ALL test files via vitest.config.ts setupFiles.
- *   - Security test files (role-escalation, auth-validation, etc.) that need
- *     per-test control declare their own vi.mock() for jwtVerifier.js.
- *     A test-file-level vi.mock() overrides this setup-file factory for that
- *     file only, so the security tests are unaffected.
+ *   - The real verifier suite calls vi.unmock() and dynamically imports the
+ *     module after installing a loopback JWKS endpoint.
+ *   - Security test files that need per-test control declare their own
+ *     vi.mock() for jwtVerifier.js.
  */
 vi.mock("../../src/auth/jwtVerifier.js", () => ({
   verifySupabaseToken: vi.fn().mockImplementation(async (token: string) => {

@@ -12,13 +12,15 @@ import { env } from "../config/env.js";
  * Cache failures are non-fatal — all helpers catch errors and fall through to
  * the underlying data source, keeping the API available when Redis is degraded.
  */
-const cacheClient = new Redis(env.REDIS_URL, {
-  maxRetriesPerRequest: 3,
-  enableReadyCheck: false,
-  lazyConnect: true,
-});
+const cacheClient = env.WORKERS_ENABLED
+  ? new Redis(env.REDIS_URL, {
+      maxRetriesPerRequest: 3,
+      enableReadyCheck: false,
+      lazyConnect: true,
+    })
+  : undefined;
 
-cacheClient.on("error", (err: Error) => {
+cacheClient?.on("error", (err: Error) => {
   // Intentionally non-crashing — log only, don't rethrow.
   //
   // console.error is deliberately avoided here: it produces an unstructured
@@ -108,8 +110,8 @@ export async function getCached<T>(
 
   // ── L2: Redis ────────────────────────────────────────────────────────────
   try {
-    const cached = await cacheClient.get(key);
-    if (cached !== null) {
+    const cached = await cacheClient?.get(key);
+    if (cached !== null && cached !== undefined) {
       l1Set(key, cached, ttlSeconds); // back-fill L1 for the next request
       return JSON.parse(cached) as T;
     }
@@ -123,7 +125,7 @@ export async function getCached<T>(
 
   l1Set(key, json, ttlSeconds); // always populate L1
   try {
-    await cacheClient.set(key, json, "EX", ttlSeconds);
+    await cacheClient?.set(key, json, "EX", ttlSeconds);
   } catch {
     // Redis write failure — non-fatal; result is still returned to caller
   }
@@ -157,6 +159,7 @@ export async function invalidateOrgAnalytics(orgId: string): Promise<void> {
     const scanAndDelete = async (pattern: string): Promise<void> => {
       let cursor = "0";
       do {
+        if (!cacheClient) return;
         const [nextCursor, keys] = await cacheClient.scan(
           cursor,
           "MATCH",
@@ -181,7 +184,7 @@ export async function invalidateOrgAnalytics(orgId: string): Promise<void> {
     // 3. Explicit deletes for dashboard keys.
     //    org:{orgId}:dashboard:snap — Phase 24 (revised) snapshot-only cache key.
     //    org:{orgId}:dashboard      — Phase 24 original key (belt-and-suspenders).
-    await cacheClient.del(
+    await cacheClient?.del(
       `org:${orgId}:dashboard:snap`,
       `org:${orgId}:dashboard`,
     );

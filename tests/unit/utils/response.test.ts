@@ -80,7 +80,7 @@ describe("handleError()", () => {
   it("maps AppError to its statusCode", () => {
     const reply = makeFakeReply();
     const request = makeFakeRequest();
-    try { handleError(new NotFoundError("Item not found"), request, reply, "ctx"); } catch (_) {}
+    expect(() => handleError(new NotFoundError("Item not found"), request, reply, "ctx")).toThrow(NotFoundError);
     expect(reply.status).toHaveBeenCalledWith(404);
     expect(reply.send).toHaveBeenCalledWith(
       expect.objectContaining({ success: false, error: "Item not found" }),
@@ -89,26 +89,21 @@ describe("handleError()", () => {
 
   it("maps BadRequestError to 400", () => {
     const reply = makeFakeReply();
-    try { handleError(new BadRequestError("bad"), makeFakeRequest(), reply, "ctx"); } catch (_) {}
+    expect(() => handleError(new BadRequestError("bad"), makeFakeRequest(), reply, "ctx")).toThrow(BadRequestError);
     expect(reply.status).toHaveBeenCalledWith(400);
   });
 
   it("maps ForbiddenError to 403", () => {
     const reply = makeFakeReply();
-    try { handleError(new ForbiddenError(), makeFakeRequest(), reply, "ctx"); } catch (_) {}
+    expect(() => handleError(new ForbiddenError(), makeFakeRequest(), reply, "ctx")).toThrow(ForbiddenError);
     expect(reply.status).toHaveBeenCalledWith(403);
   });
 
   it("maps ZodError to 400 with joined issue messages", () => {
     const reply = makeFakeReply();
     const request = makeFakeRequest();
-    let zodError: ZodError | undefined;
-    try {
-      z.object({ name: z.string().min(3) }).parse({ name: "x" });
-    } catch (e) {
-      zodError = e as ZodError;
-    }
-    try { handleError(zodError!, request, reply, "ctx"); } catch (_) {}
+    const result = z.object({ name: z.string().min(3) }).safeParse({ name: "x" });
+    expect(() => handleError(result.error, request, reply, "ctx")).toThrow(ZodError);
     expect(reply.status).toHaveBeenCalledWith(400);
     const body = (reply.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
       error: string;
@@ -119,7 +114,7 @@ describe("handleError()", () => {
   it("maps unknown errors to 500 and logs them", () => {
     const reply = makeFakeReply();
     const request = makeFakeRequest();
-    try { handleError(new Error("boom"), request, reply, "test context"); } catch (_) {}
+    expect(() => handleError(new Error("boom"), request, reply, "test context")).toThrow("boom");
     expect(reply.status).toHaveBeenCalledWith(500);
     expect(
       (request.log.error as ReturnType<typeof vi.fn>).mock.calls[0]?.[1],
@@ -129,7 +124,7 @@ describe("handleError()", () => {
   it("includes requestId in every error response", () => {
     const reply = makeFakeReply();
     const request = makeFakeRequest("my-req");
-    try { handleError(new AppError("oops", 422), request, reply, "ctx"); } catch (_) {}
+    expect(() => handleError(new AppError("oops", 422), request, reply, "ctx")).toThrow(AppError);
     const body = (reply.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
       requestId: string;
     };

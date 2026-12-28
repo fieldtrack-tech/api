@@ -6,23 +6,43 @@
  * APP_ENV=test skips production-only safety checks (METRICS_SCRAPE_TOKEN,
  * CORS_ORIGIN, etc.) in the Zod superRefine guards in env.ts.
  *
- * Non-empty injected values are preserved, while blank placeholders in a
- * local `.env` are replaced with safe test defaults.
+ * Values are always overwritten so developer or CI credentials cannot leak
+ * into routine tests.
  */
-const setTestDefault = (name: string, value: string): void => {
-  if (!process.env[name]?.trim()) process.env[name] = value;
+const setTestValue = (name: string, value: string): void => {
+  process.env[name] = value;
 };
 
 process.env["APP_ENV"] = "test";
 process.env["NODE_ENV"] = "test";
+process.env["CONFIG_VERSION"] = "1";
 process.env["PORT"] = "3001";
-setTestDefault("SUPABASE_URL", "https://placeholder.supabase.co");
-setTestDefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key-placeholder");
-setTestDefault("SUPABASE_ANON_KEY", "test-anon-key-placeholder");
-setTestDefault("SUPABASE_JWT_SECRET", "test-jwt-secret-placeholder");
-setTestDefault("REDIS_URL", "redis://localhost:6379");
-setTestDefault("TEMPO_ENDPOINT", "http://localhost:4318");
-setTestDefault("CORS_ORIGIN", "http://localhost:3000");
+setTestValue("APP_BASE_URL", "");
+setTestValue("API_BASE_URL", "");
+setTestValue("FRONTEND_BASE_URL", "");
+setTestValue("SUPABASE_URL", "https://placeholder.supabase.co");
+setTestValue("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_fixture");
+setTestValue("SUPABASE_SECRET_KEY", "sb_secret_test_fixture");
+setTestValue("SUPABASE_ANON_KEY", "");
+setTestValue("SUPABASE_SERVICE_ROLE_KEY", "");
+setTestValue("REDIS_URL", "redis://127.0.0.1:6379");
+setTestValue("TEMPO_ENDPOINT", "http://127.0.0.1:4318");
+setTestValue("CORS_ORIGIN", "http://localhost:3000");
+setTestValue("METRICS_SCRAPE_TOKEN", "");
+setTestValue("SERVICE_NAME", "fieldtrack-api-test");
+setTestValue("GITHUB_SHA", "");
+setTestValue("BODY_LIMIT_BYTES", "1000000");
+setTestValue("REQUEST_TIMEOUT_MS", "30000");
+setTestValue("MAX_QUEUE_DEPTH", "1000");
+setTestValue("WEBHOOK_DLQ_MAX_SIZE", "10000");
+setTestValue("WEBHOOK_DLQ_RETENTION_DAYS", "30");
+setTestValue("WEBHOOK_MAX_PAYLOAD_BYTES", "262144");
+setTestValue("MAX_POINTS_PER_SESSION", "50000");
+setTestValue("MAX_SESSION_DURATION_HOURS", "168");
+setTestValue("WORKER_CONCURRENCY", "1");
+setTestValue("ANALYTICS_WORKER_CONCURRENCY", "5");
+setTestValue("WEBHOOK_WORKER_CONCURRENCY", "5");
+setTestValue("WORKERS_ENABLED", "false");
 // Disable OTel SDK in tests — prevents network dial-out and import-time
 // side effects caused by sdk.start() during module loading.
 process.env["OTEL_SDK_DISABLED"] = "true";

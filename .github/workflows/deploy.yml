@@ -1,499 +1,87 @@
-# .github/workflows/deploy.yml
-#
-# Production deployment and optional beta fast-forward
-#
-# Design principles:
-#   1. Triggered ONLY after CodeQL deep scan completes successfully — no polling, no race.
-#      Uses workflow_run event: deploy is event-driven, not concurrent with security scan.
-#   2. Consolidated validate stage: security gate, TypeScript check, Fastify bootstrap,
-#      env contract, infra leakage guard, and full test suite in a single job.
-#   3. Deterministic build & push: Bit-for-bit reproducible image tagged by commit SHA
-#      and pushed to GitHub Container Registry (GHCR).
-#   4. Single SSH deployment session: Runs VPS readiness check and deploy.sh in a single
-#      SSH invocation to eliminate network flakiness, credential fatigue, and session drops.
-#   5. Only the locked VPS script knows whether a traffic switch needs recovery.
-#   6. Third-party actions pinned to immutable commit SHAs for security & reproducibility.
-#   7. Concurrency group 'production-deploy' with cancel-in-progress: false prevents overlaps.
-#
-# Pipeline structure:
-#   validate (security gate, typecheck, bootstrap, env/infra guards, tests)
-#     └─► build-push (build image, verify TLS, compare PR digest, push to GHCR)
-#           └─► deploy (single SSH session: readiness check + blue-green deploy.sh)
-#                 └─► sync-beta (existing fast-forwardable branch only)
-
-name: Deploy to Production
+name: Release validated API image
 
 on:
-  workflow_run:
-    workflows: ["CodeQL — Deep Scan (post-merge)"]
-    types:
-      - completed
-    branches:
-      - master
-  workflow_dispatch:
-
-concurrency:
-  group: production-deploy
-  cancel-in-progress: false
+  workflow_call:
 
 permissions:
-  actions: read
   contents: read
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # STAGE 1: validate
-  #
-  # Combines pre-flight security gate, SHA resolution, linting, typechecking,
-  # bootstrap sanity, architectural contract guards, and full API test suite.
-  # ---------------------------------------------------------------------------
-  validate:
-    name: Validate (Security Gate, Contracts & Tests)
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      deploy_sha: ${{ steps.sha.outputs.deploy_sha }}
-    env:
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL_TEST }}
-      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY_TEST }}
-      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY_TEST }}
-    steps:
-      - name: Resolve deploy SHA
-        id: sha
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "deploy_sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy_sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Verify CodeQL deep scan passed
-        if: github.event_name == 'workflow_run'
-        run: |
-          CONCLUSION="${{ github.event.workflow_run.conclusion }}"
-          BRANCH="${{ github.event.workflow_run.head_branch }}"
-          SHA="${{ github.event.workflow_run.head_sha }}"
-          echo "CodeQL deep scan conclusion : $CONCLUSION"
-          echo "Scanned commit SHA          : $SHA"
-          echo "Head branch                 : $BRANCH"
-          if [ "$BRANCH" != "master" ]; then
-            echo "::error::Deploy blocked — head_branch=$BRANCH (only master is allowed to deploy to production)."
-            exit 1
-          fi
-          if [ "$CONCLUSION" != "success" ]; then
-            echo "::error::CodeQL deep scan did not pass (conclusion=$CONCLUSION)."
-            exit 1
-          fi
-          echo "✓ CodeQL gate passed — safe to deploy SHA $SHA (branch=$BRANCH)"
-
-      - name: Verify CodeQL deep scan passed for manual SHA
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEPLOY_SHA: ${{ github.sha }}
-        run: |
-          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
-            echo "::error::Manual production deployment is permitted only from master."
-            exit 1
-          fi
-          RUN_COUNT=$(gh api \
-            "/repos/$GITHUB_REPOSITORY/actions/workflows/codeql-deep.yml/runs?head_sha=$DEPLOY_SHA&per_page=100" \
-            --jq '[.workflow_runs[] | select(.head_sha == env.DEPLOY_SHA and .head_branch == "master" and .conclusion == "success")] | length')
-          if [ "$RUN_COUNT" -lt 1 ]; then
-            echo "::error::No successful CodeQL deep scan found for manual deploy SHA $DEPLOY_SHA."
-            exit 1
-          fi
-          echo "✓ CodeQL deep scan passed for manual deploy SHA $DEPLOY_SHA"
-
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ steps.sha.outputs.deploy_sha }}
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies (with retry)
-        run: |
-          echo "::group::npm ci"
-          for attempt in 1 2 3; do
-            npm ci && break
-            [ $attempt -eq 3 ] && { echo "::error::npm ci failed after 3 attempts"; exit 1; }
-            echo "Attempt $attempt failed — retrying in 15s..."
-            sleep 15
-          done
-          echo "::endgroup::"
-
-      - name: TypeScript check
-        run: npm run typecheck
-
-      - name: Audit runtime dependencies
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: Verify forward migrations
-        run: node scripts/test-migration-replay.mjs && node scripts/test-field-operations-sql.mjs
-
-      - name: Exercise deploy recovery with isolated Docker fixtures
-        run: bash tests/integration/deploy-recovery.sh
-
-      - name: Fastify bootstrap sanity check
-        run: npm run ci:bootstrap
-
-      - name: Env contract guard (no direct process.env outside env.ts)
-        run: |
-          if grep -r --include="*.ts" "process\.env" src/ \
-               | grep -v "src/config/env\.ts"; then
-            echo "::error::Direct process.env access detected outside env.ts — use: import { env } from './config/env.js' instead"
-            exit 1
-          fi
-          echo "✅ Env contract clean — no direct process.env access outside env.ts"
-
-      - name: Block monitoring infra client references in API source
-        run: |
-          LEAKS=$(grep -rhE "(alertmanager|docker-compose\.monitoring)" src/ tests/ 2>/dev/null \
-                    | grep -Ev '^\s*(//|#|\*|/\*)' || true)
-          if [ -n "$LEAKS" ]; then
-            echo "::error::Infra client references found in src/ or tests/"
-            echo "$LEAKS"
-            exit 1
-          fi
-          echo "✓ No alertmanager/monitoring-compose references in src/ or tests/"
-
-      - name: Block docker-compose.monitoring references in deploy path
-        run: |
-          if grep -E "docker-compose\.monitoring" scripts/deploy.sh 2>/dev/null | grep -Ev '^\s*#'; then
-            echo "::error::deploy.sh references docker-compose.monitoring — deploy must be monitoring-independent"
-            exit 1
-          fi
-          echo "✓ No docker-compose.monitoring references in scripts/deploy.sh"
-
-      - name: Block /ready in deploy path (deploy.sh)
-        run: |
-          if grep -E "(/ready)" scripts/deploy.sh | grep -Ev '^\s*#'; then
-            echo "::error::deploy.sh references /ready — deploy gate must use /health only"
-            exit 1
-          fi
-          echo "✓ deploy.sh does not reference /ready"
-
-      - name: Infra contract naming guard
-        run: |
-          FAIL=0
-          if grep -rE '\bfieldtrack_network\b' src/ scripts/ \
-               --include='*.ts' --include='*.sh' \
-               2>/dev/null | grep -Ev '^[^:]+:\s*(#|//)'; then
-            echo "::error::Forbidden network name 'fieldtrack_network' found — canonical name is 'api_network'"
-            FAIL=1
-          fi
-
-          if grep -rE 'redis://localhost:[0-9]+|redis://127\.0\.0\.1:[0-9]+' . \
-               --exclude-dir=docs \
-               --exclude-dir=tests \
-               --exclude-dir=node_modules \
-               --exclude-dir=.git \
-               --exclude-dir=codeql-db \
-               --exclude='*.md' \
-               --exclude='*.test.ts' \
-               --exclude='*.unit.ts' \
-               --exclude='.env.example.dev' \
-               2>/dev/null | grep -Fv 'env-setup.ts' | grep -q .; then
-            echo "::error::localhost Redis URL found in production paths — canonical URL is redis://redis:6379"
-            FAIL=1
-          fi
-
-          [ "$FAIL" -eq 0 ] || exit 1
-          echo "✓ Infra contract naming guard passed (api_network, redis://redis:6379)"
-
-      - name: Run all tests
-        run: npm test
-
-  # ---------------------------------------------------------------------------
-  # STAGE 2: build-push
-  #
-  # Builds production Docker image, verifies runtime TLS, compares digest with
-  # PR simulation, and pushes tagged images (full SHA and short SHA) to GHCR.
-  # ---------------------------------------------------------------------------
-  build-push:
-    name: Build & Push Docker Image
-    runs-on: ubuntu-latest
-    needs: [validate]
-    timeout-minutes: 25
+  deploy:
+    name: Publish and deploy
+    if: >-
+      github.ref == 'refs/heads/master' && vars.PRODUCTION_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    environment: Production
+    timeout-minutes: 30
+    concurrency:
+      group: api-production
+      cancel-in-progress: false
     permissions:
-      actions: read
       contents: read
       packages: write
-      pull-requests: read
-    outputs:
-      sha_short:  ${{ steps.meta.outputs.sha_short }}
-      digest:     ${{ steps.digest.outputs.digest }}
-      deploy_sha: ${{ steps.meta.outputs.deploy_sha }}
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/fieldtrack-tech/api
     steps:
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ needs.validate.outputs.deploy_sha }}
-
-      - name: Extract commit SHA
-        id: meta
+      - name: Require current master after approval
         env:
-          DEPLOY_SHA: ${{ needs.validate.outputs.deploy_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "sha_short=${DEPLOY_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "deploy_sha=$DEPLOY_SHA" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Pull base images (prevent stale cache)
-        run: |
-          docker pull node:24.2.0-bookworm-slim
-          docker pull gcr.io/distroless/nodejs24-debian12:nonroot
-
-      - name: Build Docker image (pre-scan, no push)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)"
+          [[ "$current" == "$GITHUB_SHA" ]] || { echo "::error::Superseded revision"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          context: .
-          file: ./Dockerfile
-          target: production
-          build-args: |
-            NODE_ENV=production
-            CACHE_BUSTER=${{ hashFiles('**/package-lock.json') }}
-          push: false
-          load: true
-          pull: true
-          tags: |
-            fieldtrack-api:${{ steps.meta.outputs.sha_short }}
-          cache-from: type=gha,scope=production
-          cache-to: type=gha,mode=max,scope=production
-
-      - name: Scan deployable image for high and critical vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          scan-type: image
-          image-ref: fieldtrack-api:${{ steps.meta.outputs.sha_short }}
-          scanners: vuln
-          vuln-type: os,library
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: "1"
-          format: table
-
-      - name: Verify Node.js runtime (TLS operational check)
-        run: |
-          IMAGE_NAME="fieldtrack-api:${{ steps.meta.outputs.sha_short }}"
-          echo "Testing image: $IMAGE_NAME"
-          docker run --rm \
-            --entrypoint /nodejs/bin/node \
-            "$IMAGE_NAME" \
-            -e "
-              const crypto = require('crypto');
-              const tls = require('tls');
-              const ctx = tls.createSecureContext();
-              if (!ctx) { process.stderr.write('FAIL: TLS context failed\n'); process.exit(1); }
-              const h = crypto.createHash('sha256').update('smoke').digest('hex');
-              if (!h) { process.stderr.write('FAIL: hash failed\n'); process.exit(1); }
-              process.stdout.write('node=' + process.versions.node + ' openssl=' + process.versions.openssl + ' tls=ok\n');
-            "
-
-      - name: Capture image digest
-        id: digest
-        run: |
-          IMAGE_NAME="fieldtrack-api:${{ steps.meta.outputs.sha_short }}"
-          DIGEST=$(docker inspect "$IMAGE_NAME" --format='{{.Id}}')
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "::group::Build traceability"
-          echo "  Commit SHA   : ${{ needs.validate.outputs.deploy_sha }}"
-          echo "  Image tag    : $IMAGE_NAME"
-          echo "  Image digest : $DIGEST"
-          echo "::endgroup::"
-
-      - name: Verify image digest parity with PR simulation
-        continue-on-error: true
+          name: api-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: Confirm the tested image and SSH reachability before publishing
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
         run: |
-          PR=$(gh api \
-            "/repos/${{ github.repository }}/commits/${{ needs.validate.outputs.deploy_sha }}/pulls" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            --jq 'map(select(.merged_at != null and .base.ref == "master")) | first | select(. != null) | [.number, .head.sha] | @tsv')
-
-          if [ -z "$PR" ]; then
-            echo "No merged PR found for ${{ needs.validate.outputs.deploy_sha }} — skipping digest comparison."
-            exit 0
-          fi
-          read -r PR_NUMBER PR_HEAD <<< "$PR"
-
-          echo "Associated PR: #${PR_NUMBER}"
-          RUN_ID=$(gh run list \
-            --repo "${{ github.repository }}" \
-            --workflow "pr.yml" \
-            --commit "$PR_HEAD" \
-            --event pull_request \
-            --json databaseId,conclusion,headSha \
-            --jq "map(select(.conclusion == \"success\")) | .[0].databaseId // empty")
-
-          if [ -z "$RUN_ID" ]; then
-            echo "No successful PR validation run found — skipping digest comparison."
-            exit 0
-          fi
-
-          gh run download "$RUN_ID" \
-            --repo "${{ github.repository }}" \
-            --name "image-digest-pr-${PR_NUMBER}" \
-            --dir /tmp/pr-digest
-
-          if [ ! -f /tmp/pr-digest/image-digest.txt ]; then
-            echo "PR image-digest artifact not found — skipping comparison."
-            exit 0
-          fi
-
-          PR_DIGEST=$(cat /tmp/pr-digest/image-digest.txt)
-          DEPLOY_DIGEST="${{ steps.digest.outputs.digest }}"
-          if [ "$PR_DIGEST" = "$DEPLOY_DIGEST" ]; then
-            echo "✓ Digest match — bit-for-bit parity confirmed between PR and deploy."
-          else
-            echo "⚠ Digest mismatch — builds diverged between PR and deploy."
-          fi
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+          docker load -i "$RUNNER_TEMP/api.tar"
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "fieldtrack-api:$GITHUB_SHA")"
+          [[ "$revision" == "$GITHUB_SHA" ]]
+          bash scripts/deploy-ssh.sh "$GITHUB_SHA" --preflight
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push verified image to registry
+          password: ${{ github.token }}
+      - name: Publish the tested manifest and verify its registry reference
+        id: publish
+        shell: bash
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          docker tag \
-            fieldtrack-api:${{ steps.meta.outputs.sha_short }} \
-            ghcr.io/${OWNER}/api:${{ steps.meta.outputs.deploy_sha }}
-          docker push ghcr.io/${OWNER}/api:${{ steps.meta.outputs.deploy_sha }}
-
-          docker tag \
-            fieldtrack-api:${{ steps.meta.outputs.sha_short }} \
-            ghcr.io/${OWNER}/api:${{ steps.meta.outputs.sha_short }}
-          docker push ghcr.io/${OWNER}/api:${{ steps.meta.outputs.sha_short }}
-          echo "✓ Pushed ghcr.io/${OWNER}/api:${{ steps.meta.outputs.deploy_sha }}"
-
-      - name: Save build provenance
-        env:
-          IMAGE_NAME: fieldtrack-api:${{ steps.meta.outputs.sha_short }}
-          IMAGE_DIGEST: ${{ steps.digest.outputs.digest }}
-        run: |
-          echo "commit=${{ needs.validate.outputs.deploy_sha }}" > provenance.txt
-          echo "ref=${{ github.ref }}" >> provenance.txt
-          echo "image=${IMAGE_NAME}" >> provenance.txt
-          echo "registry_tag=ghcr.io/${{ github.repository_owner }}/api:${{ steps.meta.outputs.deploy_sha }}" >> provenance.txt
-          echo "digest=${IMAGE_DIGEST}" >> provenance.txt
-          echo "workflow=${{ github.workflow }}" >> provenance.txt
-          echo "run_id=${{ github.run_id }}" >> provenance.txt
-
-      - name: Upload provenance artifact
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+          docker tag "fieldtrack-api:$GITHUB_SHA" "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          digest="$(awk '$2=="digest:" {print $3}' "$RUNNER_TEMP/push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No unique manifest digest"; exit 1; }
+          docker pull "$IMAGE@$digest"
+          tested="$(docker image inspect --format '{{.Id}}' "fieldtrack-api:$GITHUB_SHA")"
+          actual="$(docker image inspect --format '{{.Id}}' "$IMAGE@$digest")"
+          [[ "$tested" == "$actual" ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Release: $GITHUB_SHA@$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          name: provenance-${{ steps.meta.outputs.sha_short }}
-          path: provenance.txt
-          retention-days: 90
-
-  # ---------------------------------------------------------------------------
-  # STAGE 3: deploy
-  #
-  # Single SSH session executing:
-  #   1. VPS readiness check (vps-readiness-check.sh)
-  #   2. Local repo sync to exact deploy SHA
-  #   3. Blue-green deployment (deploy.sh) with single nginx reload & verification
-  # ---------------------------------------------------------------------------
-  deploy:
-    name: Deploy (Blue-Green VPS)
-    runs-on: ubuntu-latest
-    needs: [validate, build-push]
-    timeout-minutes: 25
-    steps:
-      - name: Validate required deployment secrets
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Deploy the attested manifest once
         env:
-          API_BASE_URL: ${{ secrets.API_BASE_URL }}
-          CORS_ORIGIN: ${{ secrets.CORS_ORIGIN }}
-        run: |
-          if [ -z "${API_BASE_URL:-}" ]; then
-            echo "::error::API_BASE_URL secret is not set. Deployment aborted."
-            exit 1
-          fi
-          if [ -z "${CORS_ORIGIN:-}" ]; then
-            echo "::error::CORS_ORIGIN secret is not set. Deployment aborted."
-            exit 1
-          fi
-          echo "✓ Required deployment secrets verified"
-
-      - name: Execute Blue-Green Deployment via SSH
-        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
-        with:
-          host: ${{ secrets.DO_HOST }}
-          username: ${{ secrets.DO_USER }}
-          key: ${{ secrets.DO_SSH_KEY }}
-          script: |
-            set -euo pipefail
-            T0=$(date +%s)
-            export DEPLOY_ROOT="${DEPLOY_ROOT:-$HOME/api}"
-            export INFRA_ROOT="${INFRA_ROOT:-/opt/infra}"
-            [ -d "$DEPLOY_ROOT" ] || { echo "::error::DEPLOY_ROOT not found: $DEPLOY_ROOT"; exit 1; }
-            cd "$DEPLOY_ROOT"
-
-            echo "=== Step 1: Sync deployment scripts to exact commit SHA ==="
-            git fetch origin
-            git reset --hard "${{ needs.build-push.outputs.deploy_sha }}"
-            chmod +x scripts/*.sh
-
-            echo "=== Step 2: VPS Readiness Pre-Flight Check ==="
-            ./scripts/vps-readiness-check.sh
-
-            echo "=== Step 3: Run Blue-Green Deployment ==="
-            ./scripts/deploy.sh "${{ needs.build-push.outputs.deploy_sha }}"
-
-            echo "[DEPLOY] Completed successfully in $(($(date +%s) - T0))s"
-
-      - name: Deployment summary
-        if: always()
-        run: |
-          DEPLOY_SHA="${{ needs.build-push.outputs.deploy_sha }}"
-          {
-            echo "## Deployment Summary"
-            echo "| Field | Value |"
-            echo "|---|---|"
-            echo "| Deploy SHA | \`${DEPLOY_SHA}\` |"
-            echo "| Status | ${{ job.status }} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  sync-beta:
-    name: Fast-forward existing beta to the deployed commit
-    runs-on: ubuntu-latest
-    needs: [build-push, deploy]
-    permissions:
-      contents: write
-    timeout-minutes: 5
-    steps:
-      - name: Preserve beta-only commits
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEPLOY_SHA: ${{ needs.build-push.outputs.deploy_sha }}
-        run: |
-          set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          beta=$(gh api "$repo/git/matching-refs/heads/beta" \
-            --jq '.[] | select(.ref == "refs/heads/beta") | .object.sha')
-          if [[ -z "$beta" || "$beta" == "$DEPLOY_SHA" ]]; then
-            echo "No beta branch to advance."
-            exit 0
-          fi
-          status=$(gh api "$repo/compare/$beta...$DEPLOY_SHA" --jq .status)
-          if [[ "$status" != ahead ]]; then
-            echo "::notice::Preserving beta ($status); reconcile beta-only commits manually."
-            exit 0
-          fi
-          # PATCH cannot recreate a deleted branch. Refuse concurrent divergence.
-          gh api --method PATCH "$repo/git/refs/heads/beta" \
-            -f sha="$DEPLOY_SHA" -F force=false --jq .object.sha
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+        run: bash scripts/deploy-ssh.sh "$GITHUB_SHA" "$DIGEST"

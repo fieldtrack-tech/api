@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../../src/config/supabase.js", () => ({
   supabaseServiceClient: {
     from: vi.fn(() => {
-      const builder: Record<string, any> = {};
+      const builder: Record<string, unknown> = {};
       for (const method of ["select", "update", "eq"]) {
         builder[method] = vi.fn(() => builder);
       }

@@ -91,9 +91,9 @@ not working `/reset-password` or `/accept-invite` flows in this checkout.
 | Variable | Required | Purpose |
 |----------|:---:|---------|
 | `SUPABASE_URL` | ✅ | Supabase project URL |
-| `SUPABASE_ANON_KEY` | ✅ | Supabase public/anon key (safe for browser) |
-| `SUPABASE_SERVICE_ROLE_KEY` | ✅ | Service role key — bypasses RLS. **Never expose to clients.** |
-| `SUPABASE_JWT_SECRET` | Test harness only | Not in the API environment schema. Test JWT signing uses fake HS256 credentials; runtime verification uses ES256/JWKS. |
+| `SUPABASE_PUBLISHABLE_KEY` | ✅ | `sb_publishable_...` for stateless Auth clients; not a user JWT. |
+| `SUPABASE_SECRET_KEY` | ✅ | `sb_secret_...` for privileged repositories and workers. Bypasses RLS. **Server only.** |
+| `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Migration only | Corresponding legacy HS256 JWTs must have the exact `anon` or `service_role` role. Each fallback applies only when its modern variable is missing or blank. Invalid modern keys fail startup. |
 | `REDIS_URL` | ✅ | Redis connection URL (`redis://` or `rediss://`) |
 
 ### Security & Observability
@@ -140,18 +140,21 @@ It does not make all readiness or queue business paths independent of Redis.
 
 ## CI / Scripts — GitHub Actions + Shell Scripts
 
-Variables consumed by deploy scripts and workflows.
-Stored as **GitHub repository secrets**.
+Routine validation needs no GitHub secrets and does not load a developer `.env`.
+The API uses ES256/JWKS for user tokens. Do not set `SUPABASE_JWT_SECRET` for tests.
+Restrict the following **Production environment secrets** to `master`:
 
 | Secret Name | Purpose | Used By |
 |------------|---------|---------|
-| `API_BASE_URL` | Full public URL of the API for health probes | `deploy.yml`, `deploy.sh` |
-| `CORS_ORIGIN` | Allowed CORS origins for the deployed container | `deploy.yml` (pre-flight validation) |
-| `DO_HOST` | DigitalOcean VPS IP / hostname | SSH deploy steps |
-| `DO_USER` | SSH username on VPS | SSH deploy steps |
-| `DO_SSH_KEY` | SSH private key (PEM) | SSH deploy steps |
+| `VPS_HOST` | VPS IP or hostname | SSH deploy steps |
+| `VPS_USER` | SSH username on VPS | SSH deploy steps |
+| `VPS_SSH_KEY` | Dedicated non-interactive SSH private key | SSH deploy steps |
+| `VPS_KNOWN_HOSTS` | Console-verified SSH host key line | SSH deploy steps |
+| `VPS_SSH_PORT` | Optional port, default 22 | SSH deploy steps |
 
-> **Renamed:** `FT_API_BASE_URL` → `API_BASE_URL`. Update the GitHub repo secret accordingly.
+`PRODUCTION_DEPLOY_ENABLED` is a repository Actions **variable**, not a
+secret. Leave unset until ready. `API_BASE_URL` and `CORS_ORIGIN` belong
+in the host `.env`, not the workflow.
 
 ---
 
@@ -184,9 +187,8 @@ API_BASE_URL=http://localhost:3001
 FRONTEND_BASE_URL=http://localhost:3000
 CORS_ORIGIN=http://localhost:3000
 SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_ANON_KEY=eyJ...
-SUPABASE_SERVICE_ROLE_KEY=eyJ...
-SUPABASE_JWT_SECRET=at-least-32-chars-long-for-hs256-dev
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_REPLACE_ME
+SUPABASE_SECRET_KEY=sb_secret_REPLACE_ME
 REDIS_URL=redis://localhost:6379
 ```
 
@@ -210,6 +212,12 @@ API_HOSTNAME=api.staging.getfieldtrack.app
 # Backend
 APP_ENV=production
 NODE_ENV=production
+CONFIG_VERSION=1
+WORKERS_ENABLED=true
+REDIS_URL=redis://redis:6379
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_REPLACE_ME
+SUPABASE_SECRET_KEY=sb_secret_REPLACE_ME
 API_BASE_URL=https://api.getfieldtrack.app
 APP_BASE_URL=https://getfieldtrack.app
 FRONTEND_BASE_URL=https://app.getfieldtrack.app
@@ -221,12 +229,11 @@ API_HOSTNAME=api.getfieldtrack.app
 METRICS_SCRAPE_TOKEN=<same token as backend>
 GRAFANA_ADMIN_PASSWORD=<strong password>
 
-# GitHub Secrets (repo settings → Secrets and variables → Actions)
-API_BASE_URL=https://api.getfieldtrack.app
-CORS_ORIGIN=https://app.getfieldtrack.app
-DO_HOST=<vps-ip>
-DO_USER=ashish
-DO_SSH_KEY=<pem private key>
+# GitHub environment secrets (not part of either .env)
+VPS_HOST=<vps-host>
+VPS_USER=<deploy-user>
+VPS_SSH_KEY=<dedicated private key>
+VPS_KNOWN_HOSTS=<verified known_hosts line>
 ```
 
 ---
@@ -253,15 +260,7 @@ INR / IST (UTC+05:30, `Asia/Kolkata`) defaults, confirmed from the admin dashboa
 Warehouse rates/radii and employee basic pay also live in database tables.
 
 Web configuration uses `NEXT_PUBLIC_API_BASE_URL`, `NEXT_PUBLIC_SUPABASE_URL`,
-`NEXT_PUBLIC_SUPABASE_ANON_KEY` and server-only `API_DESTINATION_URL` in proxy mode.
-Android uses `API_BASE_URL` in `local.properties` for debug builds; release uses
-the build script's production URL. Never place a service-role key in either client.
-
-The following variables were **renamed** as part of the env contract cleanup (March 2026):
-
-| Old Name | New Name | Where |
-|----------|----------|-------|
-| `FT_API_BASE_URL` | `API_BASE_URL` | GitHub secrets, `deploy.yml` |
-
-**Action required:**
-1. Rename the GitHub repository secret `FT_API_BASE_URL` → `API_BASE_URL`
+`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` and server-only `API_DESTINATION_URL` in proxy mode.
+Standalone Android uses `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`.
+Never put the privileged key in either client. Verify Auth, scoped requests,
+private Storage and workers in every deployed runtime before retiring legacy keys.

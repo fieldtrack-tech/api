@@ -53,17 +53,12 @@ vi.mock("../../../src/config/supabase.js", () => ({
       createSignedUploadUrl: vi.fn(),
     },
   },
-  supabaseAnonClient: {
-    from: vi.fn().mockReturnThis(),
-  },
-}));
-
-vi.mock("../../../src/auth/jwtVerifier.js", () => ({
-  verifySupabaseToken: vi.fn().mockImplementation(async (token: string) => {
-    const parts = token.split(".");
-    if (parts.length !== 3) throw new Error("Invalid JWT structure");
-    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-  }),
+  createSupabaseAuthClient: vi.fn(() => ({
+    auth: {
+      signInWithPassword: vi.fn(),
+      refreshSession: vi.fn(),
+    },
+  })),
 }));
 
 import {

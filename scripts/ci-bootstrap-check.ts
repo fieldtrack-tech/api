@@ -7,19 +7,21 @@ const bootstrapEnvDefaults: Record<string, string> = {
   API_BASE_URL: "http://localhost:3000",
   FRONTEND_BASE_URL: "http://localhost:3000",
   CORS_ORIGIN: "http://localhost:3000",
-  REDIS_URL: "redis://invalid-ci-host:6379",
+  REDIS_URL: "redis://127.0.0.1:6379",
   WORKERS_ENABLED: "false",
   METRICS_SCRAPE_TOKEN: "dummy",
   SUPABASE_URL: "https://ci-bootstrap.supabase.co",
-  SUPABASE_ANON_KEY: "ci-bootstrap-anon-key",
-  SUPABASE_SERVICE_ROLE_KEY: "ci-bootstrap-service-role-key",
+  SUPABASE_PUBLISHABLE_KEY: "sb_publishable_ci_bootstrap",
+  SUPABASE_SECRET_KEY: "sb_secret_ci_bootstrap",
+  TEMPO_ENDPOINT: "http://127.0.0.1:4318",
+  OTEL_SDK_DISABLED: "true",
 };
 
 for (const [key, value] of Object.entries(bootstrapEnvDefaults)) {
-  if (!process.env[key]) {
-    process.env[key] = value;
-  }
+  process.env[key] = value;
 }
+delete process.env["SUPABASE_ANON_KEY"];
+delete process.env["SUPABASE_SERVICE_ROLE_KEY"];
 
 async function main(): Promise<void> {
   const { buildApp } = await import("../src/app.js");

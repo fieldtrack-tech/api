@@ -1,9 +1,12 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  envDir: false,
   test: {
     globals: true,
     environment: "node",
+    // Limit concurrent Fastify instances and cold ESM imports on high-core hosts.
+    maxWorkers: 4,
     // Heavy ESM packages (BullMQ, @supabase/supabase-js) can take >5 s on
     // first import in a cold Vitest worker. 15 s gives ample headroom while
     // still catching genuine infinite-loop hangs.

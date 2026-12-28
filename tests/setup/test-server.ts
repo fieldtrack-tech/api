@@ -27,17 +27,21 @@ import fastifyJwt from "@fastify/jwt";
 import { registerZod } from "../../src/plugins/zod.plugin.js";
 import { registerRoutes } from "../../src/routes/index.js";
 import { AppError } from "../../src/utils/errors.js";
+import {
+  signTestToken,
+  TEST_ADMIN_ID,
+  TEST_EMPLOYEE_ID,
+  TEST_JWT_SECRET,
+  TEST_ORG_ID,
+} from "./test-identities.js";
 
-// ─── Shared test identity constants ──────────────────────────────────────────
-
-// UUIDs must satisfy Zod v4's stricter RFC-4122 regex:
-// 3rd group starts with [1-8] (version), 4th group starts with [89abAB] (variant).
-export const TEST_ORG_ID = "11111111-1111-4111-8111-111111111111";
-/** A second organisation used in cross-tenant isolation tests. */
-export const TEST_ORG_ID_B = "22222222-2222-4222-8222-222222222222";
-export const TEST_EMPLOYEE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-export const TEST_ADMIN_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-export const TEST_SESSION_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+export {
+  TEST_ADMIN_ID,
+  TEST_EMPLOYEE_ID,
+  TEST_ORG_ID,
+  TEST_ORG_ID_B,
+  TEST_SESSION_ID,
+} from "./test-identities.js";
 
 // ─── App factory ─────────────────────────────────────────────────────────────
 
@@ -50,7 +54,7 @@ export async function buildTestApp(): Promise<FastifyInstance> {
 
   // JWT — must match the secret used when signing test tokens
   await app.register(fastifyJwt, {
-    secret: process.env["SUPABASE_JWT_SECRET"] ?? "test-secret",
+    secret: TEST_JWT_SECRET,
   });
 
   // Mirror the production error handler from app.ts so integration tests
@@ -91,19 +95,19 @@ export async function buildTestApp(): Promise<FastifyInstance> {
 // ─── Token helpers ────────────────────────────────────────────────────────────
 
 export function signEmployeeToken(
-  app: FastifyInstance,
+  _app: FastifyInstance,
   userId = TEST_EMPLOYEE_ID,
   orgId = TEST_ORG_ID,
 ): string {
   // Embed employee_id so auth middleware can set request.employeeId without a DB call.
   // In tests, employee_id == userId for simplicity (same UUID, no actual DB mapping).
-  return app.jwt.sign({ sub: userId, role: "EMPLOYEE", org_id: orgId, employee_id: userId } as never);
+  return signTestToken({ sub: userId, role: "EMPLOYEE", org_id: orgId, employee_id: userId });
 }
 
 export function signAdminToken(
-  app: FastifyInstance,
+  _app: FastifyInstance,
   userId = TEST_ADMIN_ID,
   orgId = TEST_ORG_ID,
 ): string {
-  return app.jwt.sign({ sub: userId, role: "ADMIN", org_id: orgId } as never);
+  return signTestToken({ sub: userId, role: "ADMIN", org_id: orgId });
 }

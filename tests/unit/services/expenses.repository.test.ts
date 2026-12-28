@@ -10,7 +10,7 @@ const db = vi.hoisted(() => {
   const createQuery = () => {
     let range: [number, number] = [0, Number.MAX_SAFE_INTEGER];
     let employeeId: string | undefined;
-    const builder: Record<string, any> = {};
+    const builder: Record<string, unknown> = {};
     for (const method of ["select", "order"]) {
       builder[method] = vi.fn(() => builder);
     }

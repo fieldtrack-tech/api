@@ -458,8 +458,8 @@ describe("getPublicEnv() — safe-to-expose config subset", () => {
     expect("APP_BASE_URL" in getPublicEnv()).toBe(true);
   });
 
-  it("does NOT contain SUPABASE_SERVICE_ROLE_KEY", () => {
-    expect(getPublicEnv()).not.toHaveProperty("SUPABASE_SERVICE_ROLE_KEY");
+  it("does NOT contain SUPABASE_SECRET_KEY", () => {
+    expect(getPublicEnv()).not.toHaveProperty("SUPABASE_SECRET_KEY");
   });
 
   it("does NOT contain SUPABASE_JWT_SECRET", () => {
@@ -474,8 +474,8 @@ describe("getPublicEnv() — safe-to-expose config subset", () => {
     expect(getPublicEnv()).not.toHaveProperty("REDIS_URL");
   });
 
-  it("does NOT contain SUPABASE_ANON_KEY", () => {
-    expect(getPublicEnv()).not.toHaveProperty("SUPABASE_ANON_KEY");
+  it("does NOT contain SUPABASE_PUBLISHABLE_KEY", () => {
+    expect(getPublicEnv()).not.toHaveProperty("SUPABASE_PUBLISHABLE_KEY");
   });
 
   it("getPublicEnv().APP_ENV matches live env.APP_ENV", () => {
@@ -492,8 +492,8 @@ describe("getPublicEnv() — safe-to-expose config subset", () => {
 });
 
 describe("getPrivateEnv() — secret config subset", () => {
-  it("contains SUPABASE_SERVICE_ROLE_KEY", () => {
-    expect(getPrivateEnv()).toHaveProperty("SUPABASE_SERVICE_ROLE_KEY");
+  it("contains SUPABASE_SECRET_KEY", () => {
+    expect(getPrivateEnv()).toHaveProperty("SUPABASE_SECRET_KEY");
   });
 
   it("contains METRICS_SCRAPE_TOKEN key (value may be undefined in test env)", () => {
@@ -516,9 +516,9 @@ describe("getPrivateEnv() — secret config subset", () => {
     expect(getPrivateEnv()).not.toHaveProperty("API_BASE_URL");
   });
 
-  it("getPrivateEnv().SUPABASE_SERVICE_ROLE_KEY is a non-empty string", () => {
-    expect(typeof getPrivateEnv().SUPABASE_SERVICE_ROLE_KEY).toBe("string");
-    expect(getPrivateEnv().SUPABASE_SERVICE_ROLE_KEY.length).toBeGreaterThan(0);
+  it("getPrivateEnv().SUPABASE_SECRET_KEY is a non-empty string", () => {
+    expect(typeof getPrivateEnv().SUPABASE_SECRET_KEY).toBe("string");
+    expect(getPrivateEnv().SUPABASE_SECRET_KEY.length).toBeGreaterThan(0);
   });
 
   it("getPrivateEnv().REDIS_URL starts with redis:// or rediss://", () => {
@@ -580,13 +580,13 @@ describe("logStartupConfig", () => {
     expect(payload).toHaveProperty("tempoEndpoint");
   });
 
-  it("does NOT include SUPABASE_SERVICE_ROLE_KEY in the logged payload", () => {
+  it("does NOT include SUPABASE_SECRET_KEY in the logged payload", () => {
     const logger = { info: vi.fn() };
     logStartupConfig(logger);
     const [payload] = logger.info.mock.calls[0] as [Record<string, unknown>];
     const payloadStr = JSON.stringify(payload);
     expect(payloadStr).not.toContain("SERVICE_ROLE");
-    expect(payloadStr).not.toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(payloadStr).not.toContain(env.SUPABASE_SECRET_KEY);
   });
 
   it("does NOT include raw REDIS_URL in the logged payload (may contain password)", () => {

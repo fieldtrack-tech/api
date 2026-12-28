@@ -38,8 +38,12 @@ import dotenv from "dotenv";
 import { createHash } from "crypto";
 import { normalizeUrl } from "../utils/url.js";
 
-// Load .env file — no-op in Docker where env vars are injected at runtime.
-dotenv.config();
+// .env files are a local-development convenience, never an input to isolated
+// CI/test configuration or to staging/production runtime environment injection.
+const runtimeEnv = process.env["APP_ENV"]?.trim() || process.env["NODE_ENV"]?.trim();
+if (!["production", "staging", "test", "ci"].includes(runtimeEnv ?? "")) {
+  dotenv.config({ quiet: true });
+}
 
 // ─── Reusable field builders ───────────────────────────────────────────────────
 //
@@ -73,6 +77,106 @@ const optionalNonEmptyString = z.preprocess(
     typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined,
   z.string().min(1).optional(),
 );
+
+type SupabaseKeyKind = "publishable" | "secret";
+
+const SUPABASE_KEY_RULES: Record<
+  SupabaseKeyKind,
+  { modernPrefix: string; legacyRole: string; canonicalName: string; legacyName: string }
+> = {
+  publishable: {
+    modernPrefix: "sb_publishable_",
+    legacyRole: "anon",
+    canonicalName: "SUPABASE_PUBLISHABLE_KEY",
+    legacyName: "SUPABASE_ANON_KEY",
+  },
+  secret: {
+    modernPrefix: "sb_secret_",
+    legacyRole: "service_role",
+    canonicalName: "SUPABASE_SECRET_KEY",
+    legacyName: "SUPABASE_SERVICE_ROLE_KEY",
+  },
+};
+
+function trimmedValue(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function decodeBase64UrlJson(value: string): Record<string, unknown> | undefined {
+  try {
+    const decoded: unknown = JSON.parse(
+      Buffer.from(value, "base64url").toString("utf8"),
+    );
+    return typeof decoded === "object" && decoded !== null && !Array.isArray(decoded)
+      ? decoded as Record<string, unknown>
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Legacy Supabase keys are JWTs. This is classification only; production
+ * authentication still uses ES256/JWKS and never trusts this fallback as a
+ * bearer token.
+ */
+function isLegacySupabaseKey(value: string, expectedRole: string): boolean {
+  const parts = value.split(".");
+  if (
+    parts.length !== 3 ||
+    !/^[A-Za-z0-9_-]+$/.test(parts[0]) ||
+    !/^[A-Za-z0-9_-]+$/.test(parts[1]) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(parts[2])
+  ) {
+    return false;
+  }
+  const header = decodeBase64UrlJson(parts[0]);
+  const payload = decodeBase64UrlJson(parts[1]);
+  return header?.alg === "HS256" && payload?.role === expectedRole;
+}
+
+function isModernSupabaseKey(value: string, expectedPrefix: string): boolean {
+  return new RegExp(`^${expectedPrefix}[A-Za-z0-9._-]+$`).test(value);
+}
+
+function resolveSupabaseKey(
+  source: NodeJS.ProcessEnv,
+  kind: SupabaseKeyKind,
+): string | undefined {
+  const rules = SUPABASE_KEY_RULES[kind];
+  // A nonblank canonical value always wins. Do not silently downgrade an
+  // invalid or privilege-swapped modern key to a legacy value.
+  const canonical = trimmedValue(source[rules.canonicalName]);
+  if (canonical !== undefined) {
+    return isModernSupabaseKey(canonical, rules.modernPrefix)
+      ? canonical
+      : "__invalid_canonical_supabase_key__";
+  }
+  const legacy = trimmedValue(source[rules.legacyName]);
+  if (legacy === undefined) return undefined;
+  return isLegacySupabaseKey(legacy, rules.legacyRole) ? legacy : "__invalid_legacy_supabase_key__";
+}
+
+function supabaseKeySchema(kind: SupabaseKeyKind) {
+  const rules = SUPABASE_KEY_RULES[kind];
+  return z.preprocess(
+    (value) => (typeof value === "string" ? value.trim() : ""),
+    z
+      .string()
+      .min(
+        1,
+        `Set ${rules.canonicalName}, or the legacy ${rules.legacyName} during migration.`,
+      )
+      .refine(
+        (value) =>
+          isModernSupabaseKey(value, rules.modernPrefix) ||
+          isLegacySupabaseKey(value, rules.legacyRole),
+        `Invalid ${rules.canonicalName}: expected a ${rules.modernPrefix} key or a valid HS256 ${rules.legacyRole} JWT.`,
+      ),
+  );
+}
 
 /**
  * Zod schema for FRONTEND_BASE_URL — the canonical URL of the web frontend
@@ -245,20 +349,23 @@ const envSchema = z
      * Supabase project URL.
      * Example: https://xyzcompany.supabase.co
      */
-    SUPABASE_URL: z.string().url(),
+    SUPABASE_URL: z.preprocess(
+      (value) => (typeof value === "string" ? normalizeUrl(value.trim()) : value),
+      z.string().url(),
+    ),
 
     /**
-     * Supabase anonymous (public) key.
+     * Supabase publishable (public) key.
      * Safe to expose to browsers. Subject to Row Level Security.
      */
-    SUPABASE_ANON_KEY: z.string().min(1),
+    SUPABASE_PUBLISHABLE_KEY: supabaseKeySchema("publishable"),
 
     /**
-     * Supabase service role key.
+     * Supabase secret key.
      * NEVER expose this to clients. Bypasses Row Level Security.
      * Used exclusively by the backend for privileged database operations.
      */
-    SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+    SUPABASE_SECRET_KEY: supabaseKeySchema("secret"),
 
 
     // ── Redis ─────────────────────────────────────────────────────────────────
@@ -580,7 +687,11 @@ export type EnvConfig = z.infer<typeof envSchema>;
 // ─── Parse & validate ─────────────────────────────────────────────────────────
 
 function parseEnv(): EnvConfig {
-  const result = envSchema.safeParse(process.env);
+  const result = envSchema.safeParse({
+    ...process.env,
+    SUPABASE_PUBLISHABLE_KEY: resolveSupabaseKey(process.env, "publishable"),
+    SUPABASE_SECRET_KEY: resolveSupabaseKey(process.env, "secret"),
+  });
 
   if (!result.success) {
     // Format every validation issue as a clearly indented list so operators
@@ -726,7 +837,7 @@ export type PublicEnvConfig = ReturnType<typeof getPublicEnv>;
  */
 export function getPrivateEnv() {
   return {
-    SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_SECRET_KEY:        env.SUPABASE_SECRET_KEY,
     METRICS_SCRAPE_TOKEN:      env.METRICS_SCRAPE_TOKEN,
     REDIS_URL:                 env.REDIS_URL,
   } as const;
@@ -791,10 +902,10 @@ interface MinimalLogger {
  *   - TEMPO_ENDPOINT   — tracing export destination
  *
  * What it deliberately omits (secrets):
- *   - SUPABASE_SERVICE_ROLE_KEY
+ *   - SUPABASE_SECRET_KEY
  *   - METRICS_SCRAPE_TOKEN
  *   - REDIS_URL  (may contain a password in the connection string)
- *   - SUPABASE_ANON_KEY / SUPABASE_URL (not needed for deployment verification)
+ *   - SUPABASE_PUBLISHABLE_KEY / SUPABASE_URL (not needed for deployment verification)
  *
  * @param logger - Any logger with an `info(obj, msg)` method (e.g. app.log).
  */

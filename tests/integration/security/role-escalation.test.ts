@@ -54,7 +54,12 @@ vi.mock("../../../src/config/supabase.js", () => ({
     })),
     storage: { from: vi.fn().mockReturnThis() },
   },
-  supabaseAnonClient: { from: vi.fn().mockReturnThis() },
+  createSupabaseAuthClient: vi.fn(() => ({
+    auth: {
+      signInWithPassword: vi.fn(),
+      refreshSession: vi.fn(),
+    },
+  })),
 }));
 
 // Prevent cache reads/writes

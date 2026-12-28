@@ -3,8 +3,8 @@
   "compilerOptions": {
     "rootDir": ".",
     "types": ["vitest/globals"],
-    "noUnusedLocals": false,
-    "noUnusedParameters": false
+    "noEmit": true
   },
-  "include": ["src/**/*", "tests/**/*"]
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": ["node_modules", "dist"]
 }

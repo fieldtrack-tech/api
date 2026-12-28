@@ -5,7 +5,7 @@ import type { TenantContext } from "../../../src/utils/tenant.js";
 
 // ─── Shared mock query builder ────────────────────────────────────────────────
 
-function makeMockQuery(orgId?: string) {
+function makeMockQuery() {
   const calls: Array<{ column: string; value: string }> = [];
   return {
     eq(column: string, value: string) {

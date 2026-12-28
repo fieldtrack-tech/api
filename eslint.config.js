@@ -29,9 +29,9 @@ export default tseslint.config(
           paths: [
             {
               name: "../../config/supabase.js",
-              importNames: ["supabaseAnonClient"],
+              importNames: ["createSupabaseAuthClient"],
               message:
-                "Repository files must use supabaseServiceClient, not supabaseAnonClient. RLS bypass requires the service role — tenant isolation is enforced via orgTable().",
+              "Repository files must use supabaseServiceClient, not createSupabaseAuthClient. RLS bypass requires the secret key — tenant isolation is enforced via orgTable().",
             },
             {
               name: "../../utils/tenant.js",

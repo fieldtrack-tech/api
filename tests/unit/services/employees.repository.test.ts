@@ -12,7 +12,7 @@ const db = vi.hoisted(() => {
     const call: QueryCall = { table, operations: [] };
     state.queries.push(call);
     const response = state.responses[table]?.shift() ?? { data: [], error: null };
-    const builder: Record<string, any> = {};
+    const builder: Record<string, unknown> = {};
     const chain = (method: string) => vi.fn((...args: unknown[]) => {
       call.operations.push([method, ...args]);
       return builder;
