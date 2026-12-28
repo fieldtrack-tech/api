@@ -78,15 +78,24 @@ afterAll(async () => {
 });
 
 describe("verifySupabaseToken with local ES256 JWKS", () => {
-  it("accepts a correctly signed Supabase-shaped token", async () => {
-    const payload = await verifySupabaseToken(signToken({ keyid: kid }));
+  it.each([
+    { audience: "authenticated" },
+    { audience: ["authenticated"] },
+  ])("normalizes the verified Supabase audience $audience", async ({ audience }) => {
+    const payload = await verifySupabaseToken(signToken({ keyid: kid, audience }));
+    expect(payload.aud).toBe("authenticated");
     expect(payload.role).toBe("EMPLOYEE");
     expect(payload.org_id).toBe("22222222-2222-4222-8222-222222222222");
+  });
+
+  it("rejects a user token without a subject", async () => {
+    await expect(verifySupabaseToken(signToken({ keyid: kid }, { sub: undefined }))).rejects.toThrow(/subject/);
   });
 
   it.each([
     ["wrong issuer", { issuer: `${baseUrl}/wrong` }],
     ["wrong audience", { audience: "service_role" }],
+    ["mixed audiences", { audience: ["authenticated", "service_role"] }],
     ["expired token", { expiresIn: -60 }],
   ])("rejects %s", async (_name, options) => {
     await expect(verifySupabaseToken(signToken({ keyid: kid, ...options }))).rejects.toThrow();

@@ -166,17 +166,20 @@ export async function verifySupabaseToken(
           return;
         }
         
-        const payload = decoded as SupabaseJwtPayload;
-        
-        // Production safety check: validate audience
-        // Supabase issues different token types (service_role, anon, authenticated)
-        // Only allow authenticated user tokens
-        if (payload.aud !== "authenticated") {
-          reject(new Error(`Invalid token audience: ${payload.aud}`));
+        if (!decoded || typeof decoded === "string" || typeof decoded.sub !== "string" || !decoded.sub) {
+          reject(new Error("Missing token subject"));
           return;
         }
-        
-        resolve(payload);
+
+        // Supabase can encode a single audience as a string or a one-element array.
+        // jsonwebtoken checks membership, but we require exactly one audience.
+        const { aud } = decoded;
+        if (aud !== "authenticated" && !(Array.isArray(aud) && aud.length === 1 && aud[0] === "authenticated")) {
+          reject(new Error("Invalid token audience"));
+          return;
+        }
+
+        resolve({ ...decoded, sub: decoded.sub, aud: "authenticated" });
       }
     );
   });
