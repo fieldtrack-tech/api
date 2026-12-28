@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { metrics } from "../utils/metrics.js";
-import { getQueueDepth } from "../workers/distance.queue.js";
+import { getQueueDepth, pingQueueRedis } from "../workers/distance.queue.js";
 import { authenticate } from "../middleware/auth.js";
 import { requireRole } from "../middleware/role-guard.js";
 import { areWorkersStarted } from "../workers/startup.js";
@@ -241,7 +241,6 @@ export async function internalRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply): Promise<void> => {
       try {
         const { supabaseServiceClient: supabase } = await import("../config/supabase.js");
-        const { distanceQueue } = await import("../workers/distance.queue.js");
         const { shouldStartWorkers } = await import("../workers/startup.js");
 
         type CheckResult = { status: "ok" | "error"; latencyMs: number; error?: string };
@@ -249,8 +248,7 @@ export async function internalRoutes(app: FastifyInstance): Promise<void> {
         const [redisResult, dbResult] = await Promise.allSettled([
           (async (): Promise<CheckResult> => {
             const t0 = Date.now();
-            const client = (await distanceQueue.waitUntilReady()) as unknown as import("ioredis").Redis;
-            await client.ping();
+            await pingQueueRedis();
             return { status: "ok", latencyMs: Date.now() - t0 };
           })(),
           (async (): Promise<CheckResult> => {

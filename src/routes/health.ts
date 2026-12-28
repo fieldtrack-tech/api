@@ -113,7 +113,7 @@ async function probeReadiness(): Promise<ReadyResponse> {
     const [redis, supabase, bullmq] = await Promise.all([
         checkDependency(async () => {
             const { distanceQueue } = await import("../workers/distance.queue.js");
-            const client = await distanceQueue.client;
+            const client = await distanceQueue.getBackend().client;
             if (client.status !== "ready") throw new Error("Redis is unavailable");
             await client.get("fieldtrack:readiness");
         }),
@@ -128,7 +128,7 @@ async function probeReadiness(): Promise<ReadyResponse> {
                 import("../workers/distance.queue.js"), import("../workers/analytics.queue.js"),
                 import("../workers/webhook.queue.js"), import("../workers/snapshot.queue.js"),
             ]);
-            const client = await distanceQueue.client;
+            const client = await distanceQueue.getBackend().client;
             if (client.status !== "ready") throw new Error("Queue broker is unavailable");
             await Promise.all([distanceQueue.getWaitingCount(), analyticsQueue.getWaitingCount(),
                 getWebhookQueueDepth(), getSnapshotQueueDepth()]);

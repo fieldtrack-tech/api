@@ -407,9 +407,7 @@ export function startAnalyticsWorker(app: FastifyInstance): Worker | null {
       // without masking genuinely stuck jobs (e.g. a hung DB connection or
       // an infinite retry loop on a non-convergent session).
       //
-      // NOTE: BullMQ v5 does not support a per-job `timeout` in
-      // defaultJobOptions — lockDuration on the Worker is the correct
-      // mechanism for bounding job execution time in this version.
+      // The worker renews the lock while processing; this is not a job timeout.
       lockDuration: 30_000,
       // Bound the retained job records in Redis to prevent unbounded growth.
       removeOnComplete: { count: 1000 },

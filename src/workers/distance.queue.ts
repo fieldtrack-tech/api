@@ -110,6 +110,17 @@ export async function getQueueDepth(): Promise<number> {
   return getDistanceQueue().getWaitingCount();
 }
 
+export async function pingQueueRedis(): Promise<string> {
+  // BullMQ 6 forwards ioredis commands but its portable client omits PING.
+  const client = await getDistanceQueue().getBackend().client;
+  if (!("ping" in client) || typeof client.ping !== "function") {
+    throw new Error("Queue Redis client does not support PING");
+  }
+  const reply: unknown = await client.ping();
+  if (reply !== "PONG") throw new Error("Unexpected Redis PING response");
+  return reply;
+}
+
 export const distanceFailedQueue = new Proxy(
   {} as Queue<DistanceFailedJobData, void, "dead-letter">,
   {

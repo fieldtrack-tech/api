@@ -110,6 +110,30 @@ async function waitForReconciliation() {
   throw new Error("The API did not expose a successful startup reconciliation");
 }
 
+const connection = { host: "127.0.0.1", port: 6379 };
+
+async function verifyQueueProbes() {
+  const ping = await fetch("http://127.0.0.1:3000/debug/redis", { signal: AbortSignal.timeout(5000) });
+  assert.equal(ping.status, 200);
+  assert.deepEqual(await ping.json(), { status: "ok", redis: "PONG" });
+
+  const names = ["distance-engine", "analytics", "webhook-delivery", "snapshot-engine"];
+  for (const name of names) {
+    const queue = new Queue(name, { connection });
+    try {
+      assert.ok(await queue.getWorkersCount() > 0, `No worker registered for ${name}`);
+    } finally {
+      await queue.close();
+    }
+  }
+  const ready = await fetch("http://127.0.0.1:3000/ready", { signal: AbortSignal.timeout(5000) });
+  const { checks } = await ready.json();
+  assert.equal(ready.status, 200, JSON.stringify(checks));
+  assert.equal(checks.redis, "ok");
+  assert.equal(checks.bullmq, "ok");
+  assert.equal(checks.workers.active, names.length);
+}
+
 async function verifyWorker({ organizationId, employeeId, path }) {
   // Seed after initial reconciliation so that only the job can refresh this fix.
   const { id: sessionId } = await checked(service.from("attendance_sessions").insert({
@@ -123,7 +147,6 @@ async function verifyWorker({ organizationId, employeeId, path }) {
     organization_id: organizationId, employee_id: employeeId, session_id: sessionId,
     latitude, longitude, accuracy: 5, recorded_at: recordedAt,
   }));
-  const connection = { host: "127.0.0.1", port: 6379 };
   const queue = new Queue("snapshot-engine", { connection });
   const events = new QueueEvents("snapshot-engine", { connection });
   try {
@@ -164,8 +187,9 @@ try {
         const response = await fetch("http://api-blue:3000/health", { signal: AbortSignal.timeout(5000) });
         if (response.status !== 200) throw new Error("Network health check failed: " + response.status);
       `);
+      await verifyQueueProbes();
       await verifyWorker(fixture);
-      console.log("Auth hook, ES256, service-only data, private Storage, reconciliation and snapshot job passed.");
+      console.log("Auth hook, ES256, service-only data, private Storage, all four workers, Redis probes, reconciliation and snapshot job passed.");
     } finally {
       docker("rm", "-f", api);
     }

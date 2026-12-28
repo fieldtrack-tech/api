@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { Redis } from "ioredis";
-import { distanceQueue } from "../workers/distance.queue.js";
+import { pingQueueRedis } from "../workers/distance.queue.js";
 import { authenticate } from "../middleware/auth.js";
 import { env } from "../config/env.js";
 
@@ -52,11 +51,7 @@ export async function debugRoutes(app: FastifyInstance): Promise<void> {
     "/debug/redis",
     async (request, reply): Promise<void> => {
       try {
-        // Reuse the ioredis connection that BullMQ already owns.
-        // waitUntilReady() resolves to the same RedisClient instance used by
-        // the queue — no new TCP connection is opened.
-        const redisClient = (await distanceQueue.waitUntilReady()) as unknown as Redis;
-        const pong = await redisClient.ping();
+        const pong = await pingQueueRedis();
 
         request.log.info({ redis: pong }, "debug/redis ping succeeded");
         void reply.status(200).send({ status: "ok", redis: pong });

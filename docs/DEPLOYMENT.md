@@ -18,6 +18,13 @@ checks those files against that exact commit and rejects further edits or
 deletions. After integration, the new base is append-only. This does not
 repair or authorize rewriting a hosted project's migration history.
 
+**Existing Redis deployments:** the API uses BullMQ 6 with ioredis. FieldTrack
+does not schedule legacy repeatable jobs. Before upgrading a shared or older
+installation, check for v5 repeatable jobs on `distance-engine`, `analytics`,
+`webhook-delivery` and `snapshot-engine` with the v5 `getRepeatableJobs()` API.
+If present, stop the rollout and [migrate them to Job Schedulers on v5](https://docs.bullmq.io/guide/migrations/migrate-from-v5-to-v6)
+before switching workers. Do not flush Redis. New empty instances need no conversion.
+
 1. **Prepare GitHub.** Use read-only default workflow permissions. Require
    `API CI` on `master`. Restrict the `Production` environment to `master` and
    configure a reviewer. Set its `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`,

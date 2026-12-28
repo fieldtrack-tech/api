@@ -102,9 +102,7 @@ export function startDistanceWorker(app: FastifyInstance): Worker | null {
       // with setImmediate yields.  30 s gives 3× headroom without masking
       // genuinely stuck jobs (e.g. a hung DB connection).
       //
-      // NOTE: BullMQ v5 does not support a per-job `timeout` in
-      // defaultJobOptions — lockDuration on the Worker is the correct
-      // mechanism for bounding job execution time in this version.
+      // The worker renews the lock while processing; this is not a job timeout.
       lockDuration: 30_000,
       // Limit the number of completed/failed job records retained in Redis to
       // prevent unbounded memory growth over time.

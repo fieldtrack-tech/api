@@ -3,8 +3,8 @@ import { env } from "./env.js";
 /**
  * Phase 10: Redis connection options for BullMQ Queue and Worker.
  *
- * BullMQ bundles its own ioredis internally — we pass plain connection options
- * rather than an external ioredis instance to avoid version incompatibility.
+ * BullMQ 6 uses the app's ioredis peer dependency. Pass plain options so each
+ * queue or worker owns its connections.
  *
  * maxRetriesPerRequest: null — required by BullMQ for blocking commands
  * enableReadyCheck: false  — prevents startup delays in containerised envs
